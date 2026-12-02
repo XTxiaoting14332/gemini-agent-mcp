@@ -351,6 +351,7 @@ export default {
     if (
       url.pathname.startsWith("/.well-known/oauth-") ||
       url.pathname === "/.well-known/openid-configuration" ||
+      url.pathname.startsWith("/.well-known/openid-configuration/") ||
       url.pathname.startsWith("/oauth/")
     ) {
       const oauthRes = await handleOAuthAndMetadata(request, env, registry, url, corsHeaders);
@@ -360,7 +361,7 @@ export default {
     }
 
     // Dedicated per-device MCP endpoint: /mcp/:deviceId
-    const mcpDeviceMatch = url.pathname.match(/^\/mcp\/([^/]+)$/);
+    const mcpDeviceMatch = url.pathname.match(/^\/mcp\/([^/]+)\/?$/);
     if (mcpDeviceMatch?.[1]) {
       const deviceId = sanitizeDeviceId(decodeURIComponent(mcpDeviceMatch[1]));
       if (!deviceId) {
@@ -371,7 +372,7 @@ export default {
     }
 
     // Legacy / single-device fallback /mcp
-    if (url.pathname === "/mcp") {
+    if (url.pathname === "/mcp" || url.pathname === "/mcp/") {
       const explicitId = sanitizeDeviceId(
         request.headers.get("X-Device-Id") ?? url.searchParams.get("deviceId")
       );

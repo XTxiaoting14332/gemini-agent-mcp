@@ -220,6 +220,28 @@ async function run() {
       `${asMeta.authorization_endpoint}?response_type=code&client_id=${encodeURIComponent(cfg1.deviceId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${challenge}&code_challenge_method=S256&state=xyz&resource=${encodeURIComponent(cfg1.mcpUrl)}`
     );
     assert.equal(authPageRes.status, 200);
+    const authHtml = await authPageRes.text();
+    assert.ok(
+      authHtml.indexOf('value="allow"') !== -1 &&
+        authHtml.indexOf('value="deny"') !== -1 &&
+        authHtml.indexOf('value="allow"') < authHtml.indexOf('value="deny"')
+    );
+    assert.ok(authHtml.includes("formnovalidate"));
+
+    const suffixedAsRes = await fetch(
+      `${prm.authorization_servers[0]}/.well-known/oauth-authorization-server/mcp/${cfg1.deviceId}`
+    );
+    assert.equal(suffixedAsRes.status, 200);
+    const suffixedAsMeta = await suffixedAsRes.json();
+    assert.ok(suffixedAsMeta.authorization_endpoint);
+
+    const trailingMcpRes = await fetch(`${cfg1.mcpUrl}/`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })
+    });
+    assert.equal(trailingMcpRes.status, 401);
+    assert.ok(trailingMcpRes.headers.get("www-authenticate")?.includes("resource_metadata="));
 
     const form = new FormData();
     form.set("decision", "allow");

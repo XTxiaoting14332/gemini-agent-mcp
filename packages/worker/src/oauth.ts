@@ -208,9 +208,20 @@ function renderConsentPage(params: {
   }
 
   const zh = params.isZh;
+  const listedDevices = [...params.devices];
+  if (
+    params.selectedDeviceId &&
+    !listedDevices.some((d) => d.deviceId === params.selectedDeviceId)
+  ) {
+    listedDevices.unshift({
+      deviceId: params.selectedDeviceId,
+      name: params.selectedDeviceId,
+      online: false
+    });
+  }
   const deviceOptions =
-    params.devices.length > 0
-      ? params.devices
+    listedDevices.length > 0
+      ? listedDevices
           .map(
             (d) =>
               `<option value="${escapeHtml(d.deviceId)}" ${
@@ -320,7 +331,7 @@ function renderConsentPage(params: {
       font-size: 12px;
       margin-bottom: 16px;
     }
-    .actions { display: flex; gap: 10px; }
+    .actions { display: flex; flex-direction: row-reverse; gap: 10px; }
     button {
       flex: 1;
       height: 40px;
@@ -377,8 +388,8 @@ function renderConsentPage(params: {
       }
 
       <div class="actions">
-        <button type="submit" name="decision" value="deny" class="deny">${zh ? "取消" : "Cancel"}</button>
         <button type="submit" name="decision" value="allow" class="allow">${zh ? "同意授权" : "Authorize"}</button>
+        <button type="submit" name="decision" value="deny" class="deny" formnovalidate>${zh ? "取消" : "Cancel"}</button>
       </div>
     </form>
   </div>
@@ -419,7 +430,9 @@ export async function handleOAuthAndMetadata(
   if (
     request.method === "GET" &&
     (path === "/.well-known/oauth-authorization-server" ||
-      path === "/.well-known/openid-configuration")
+      path.startsWith("/.well-known/oauth-authorization-server/") ||
+      path === "/.well-known/openid-configuration" ||
+      path.startsWith("/.well-known/openid-configuration/"))
   ) {
     return Response.json(
       {
