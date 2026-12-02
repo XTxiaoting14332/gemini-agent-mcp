@@ -246,7 +246,8 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: "read_file",
-    description: "Read text file contents with optional 1-based line range.",
+    description:
+      "Read a file from an enabled workspace. Supports plain text/code files (with optional 1-based start_line/end_line) as well as images (PNG, JPEG, GIF, WebP, BMP), PDFs, and audio files (MP3, WAV, OGG, M4A, FLAC, AAC) up to 700 KB returned as native MCP multimodal content.",
     inputSchema: {
       type: "object",
       properties: {

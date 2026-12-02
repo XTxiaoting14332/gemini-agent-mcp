@@ -45,15 +45,77 @@ function jsonRpcError(
   };
 }
 
-function mcpTextResult(payload: unknown, isError = false): {
-  content: Array<{ type: "text"; text: string }>;
+type McpContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string }
+  | { type: "audio"; data: string; mimeType: string }
+  | { type: "resource"; resource: { uri: string; mimeType: string; blob: string } };
+
+interface McpToolCallResult {
+  content: McpContentBlock[];
   isError?: boolean;
-} {
+}
+
+function toFileUri(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/");
+  const prefixed = normalized.startsWith("/") ? normalized : `/${normalized}`;
+  return encodeURI(`file://${prefixed}`);
+}
+
+function mcpTextResult(payload: unknown, isError = false): McpToolCallResult {
   const text = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
   return {
     content: [{ type: "text", text }],
     ...(isError ? { isError: true } : {})
   };
+}
+
+function mcpToolResult(payload: unknown): McpToolCallResult {
+  if (payload && typeof payload === "object") {
+    const rec = payload as Record<string, unknown>;
+    if (
+      rec.encoding === "base64" &&
+      typeof rec.data === "string" &&
+      typeof rec.mimeType === "string" &&
+      (rec.mediaType === "image" || rec.mediaType === "audio" || rec.mediaType === "resource")
+    ) {
+      const pathStr = typeof rec.path === "string" ? rec.path : "file";
+      const sizeBytes = typeof rec.sizeBytes === "number" ? rec.sizeBytes : undefined;
+      const metaText: McpContentBlock = {
+        type: "text",
+        text: JSON.stringify({
+          path: pathStr,
+          mediaType: rec.mediaType,
+          mimeType: rec.mimeType,
+          ...(sizeBytes !== undefined ? { sizeBytes } : {})
+        })
+      };
+      if (rec.mediaType === "image") {
+        return {
+          content: [metaText, { type: "image", data: rec.data, mimeType: rec.mimeType }]
+        };
+      }
+      if (rec.mediaType === "audio") {
+        return {
+          content: [metaText, { type: "audio", data: rec.data, mimeType: rec.mimeType }]
+        };
+      }
+      return {
+        content: [
+          metaText,
+          {
+            type: "resource",
+            resource: {
+              uri: toFileUri(pathStr),
+              mimeType: rec.mimeType,
+              blob: rec.data
+            }
+          }
+        ]
+      };
+    }
+  }
+  return mcpTextResult(payload);
 }
 
 function extractGatewayToken(request: Request, headerName: string): string | null {
@@ -137,7 +199,7 @@ async function handleToolCall(
   hub: DurableObjectStub<RelayHub>,
   name: string,
   args: Record<string, unknown>
-): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
+): Promise<McpToolCallResult> {
   if (name === "list_workspaces") {
     const workspaces = await hub.listWorkspaces();
     return mcpTextResult({ workspaces });
@@ -338,7 +400,7 @@ async function handleToolCall(
   }
 
   const result = await hub.executeRemoteTool(name, args);
-  return mcpTextResult(result);
+  return mcpToolResult(result);
 }
 
 async function processSingleRpc(

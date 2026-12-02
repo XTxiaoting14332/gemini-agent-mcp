@@ -3,6 +3,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -21,8 +22,48 @@ import (
 
 const (
 	maxReadBytes      = 512 * 1024
+	maxMediaBytes     = 700 * 1024
 	maxCmdOutputBytes = 128 * 1024
 )
+
+func detectMediaFormat(filePath string) (string, string, bool) {
+	switch strings.ToLower(filepath.Ext(filePath)) {
+	case ".png":
+		return "image", "image/png", true
+	case ".jpg", ".jpeg":
+		return "image", "image/jpeg", true
+	case ".gif":
+		return "image", "image/gif", true
+	case ".webp":
+		return "image", "image/webp", true
+	case ".bmp":
+		return "image", "image/bmp", true
+	case ".mp3":
+		return "audio", "audio/mpeg", true
+	case ".wav":
+		return "audio", "audio/wav", true
+	case ".ogg":
+		return "audio", "audio/ogg", true
+	case ".m4a":
+		return "audio", "audio/mp4", true
+	case ".flac":
+		return "audio", "audio/flac", true
+	case ".aac":
+		return "audio", "audio/aac", true
+	case ".pdf":
+		return "resource", "application/pdf", true
+	default:
+		return "", "", false
+	}
+}
+
+func looksBinary(data []byte) bool {
+	limit := len(data)
+	if limit > 8192 {
+		limit = 8192
+	}
+	return bytes.IndexByte(data[:limit], 0) >= 0
+}
 
 var ignoredDirs = map[string]bool{
 	".git":         true,
@@ -387,6 +428,28 @@ func HandleToolRequest(req protocol.ToolRequestPayload) protocol.ToolResponsePay
 		if info.IsDir() {
 			return errResp(req.RequestID, fmt.Errorf("'%s' is not a file", target.ResolvedPath))
 		}
+		if mediaType, mimeType, isMedia := detectMediaFormat(target.ResolvedPath); isMedia {
+			if info.Size() > maxMediaBytes {
+				return errResp(req.RequestID, fmt.Errorf("Media file is %d bytes (> %d bytes WebSocket relay limit). Resize/compress it or inspect via run_command.", info.Size(), maxMediaBytes))
+			}
+			rawBytes, err := os.ReadFile(target.ResolvedPath)
+			if err != nil {
+				return errResp(req.RequestID, err)
+			}
+			return protocol.ToolResponsePayload{
+				Type:      "tool_response",
+				RequestID: req.RequestID,
+				OK:        true,
+				Result: map[string]any{
+					"path":      target.ResolvedPath,
+					"encoding":  "base64",
+					"mediaType": mediaType,
+					"mimeType":  mimeType,
+					"sizeBytes": len(rawBytes),
+					"data":      base64.StdEncoding.EncodeToString(rawBytes),
+				},
+			}
+		}
 		startLine, hasStart := getInt(req.Args, "start_line", 1)
 		if info.Size() > maxReadBytes && !hasStart {
 			return errResp(req.RequestID, fmt.Errorf("File is %d bytes (> %d bytes). Pass start_line and end_line to read a range.", info.Size(), maxReadBytes))
@@ -394,6 +457,9 @@ func HandleToolRequest(req protocol.ToolRequestPayload) protocol.ToolResponsePay
 		rawBytes, err := os.ReadFile(target.ResolvedPath)
 		if err != nil {
 			return errResp(req.RequestID, err)
+		}
+		if looksBinary(rawBytes) {
+			return errResp(req.RequestID, fmt.Errorf("File '%s' appears to be an unsupported binary file (%d bytes). Supported non-text formats: PNG, JPEG, GIF, WebP, BMP, PDF, MP3, WAV, OGG, M4A, FLAC, AAC.", target.ResolvedPath, len(rawBytes)))
 		}
 		lines := strings.Split(string(rawBytes), "\n")
 		if startLine < 1 {

@@ -8,7 +8,32 @@ import { resolveRealPathSafe, resolveSafePath } from "./security.js";
 
 const IGNORED_DIRS = new Set([".git", "node_modules", ".next", ".wrangler", "dist", ".turbo"]);
 const MAX_READ_BYTES = 512 * 1024;
+const MAX_MEDIA_BYTES = 700 * 1024;
 const MAX_CMD_OUTPUT_BYTES = 128 * 1024;
+
+const MEDIA_FORMATS: Record<string, { mediaType: "image" | "audio" | "resource"; mimeType: string }> = {
+  ".png": { mediaType: "image", mimeType: "image/png" },
+  ".jpg": { mediaType: "image", mimeType: "image/jpeg" },
+  ".jpeg": { mediaType: "image", mimeType: "image/jpeg" },
+  ".gif": { mediaType: "image", mimeType: "image/gif" },
+  ".webp": { mediaType: "image", mimeType: "image/webp" },
+  ".bmp": { mediaType: "image", mimeType: "image/bmp" },
+  ".mp3": { mediaType: "audio", mimeType: "audio/mpeg" },
+  ".wav": { mediaType: "audio", mimeType: "audio/wav" },
+  ".ogg": { mediaType: "audio", mimeType: "audio/ogg" },
+  ".m4a": { mediaType: "audio", mimeType: "audio/mp4" },
+  ".flac": { mediaType: "audio", mimeType: "audio/flac" },
+  ".aac": { mediaType: "audio", mimeType: "audio/aac" },
+  ".pdf": { mediaType: "resource", mimeType: "application/pdf" }
+};
+
+function detectMediaFormat(filePath: string): { mediaType: "image" | "audio" | "resource"; mimeType: string } | null {
+  return MEDIA_FORMATS[path.extname(filePath).toLowerCase()] ?? null;
+}
+
+function looksBinary(buf: Buffer): boolean {
+  return buf.subarray(0, 8192).includes(0);
+}
 
 function execShellCommand(
   command: string,
@@ -222,12 +247,40 @@ export async function handleToolRequest(req: ToolRequestPayload): Promise<ToolRe
       if (!stat.isFile()) {
         throw new Error(`'${target.resolvedPath}' is not a file`);
       }
+      const media = detectMediaFormat(target.resolvedPath);
+      if (media) {
+        if (stat.size > MAX_MEDIA_BYTES) {
+          throw new Error(
+            `Media file is ${stat.size} bytes (> ${MAX_MEDIA_BYTES} bytes WebSocket relay limit). Resize/compress it or inspect via run_command.`
+          );
+        }
+        const buf = fs.readFileSync(target.resolvedPath);
+        return {
+          type: "tool_response",
+          requestId,
+          ok: true,
+          result: {
+            path: target.resolvedPath,
+            encoding: "base64",
+            mediaType: media.mediaType,
+            mimeType: media.mimeType,
+            sizeBytes: buf.length,
+            data: buf.toString("base64")
+          }
+        };
+      }
       if (stat.size > MAX_READ_BYTES && args.start_line === undefined) {
         throw new Error(
           `File is ${stat.size} bytes (> ${MAX_READ_BYTES} bytes). Pass start_line and end_line to read a range.`
         );
       }
-      const raw = fs.readFileSync(target.resolvedPath, "utf8");
+      const buf = fs.readFileSync(target.resolvedPath);
+      if (looksBinary(buf)) {
+        throw new Error(
+          `File '${target.resolvedPath}' appears to be an unsupported binary file (${buf.length} bytes). Supported non-text formats: PNG, JPEG, GIF, WebP, BMP, PDF, MP3, WAV, OGG, M4A, FLAC, AAC.`
+        );
+      }
+      const raw = buf.toString("utf8");
       const lines = raw.split("\n");
       const start = Math.max(1, Number(args.start_line ?? 1) || 1);
       const end = Math.min(lines.length, Number(args.end_line ?? lines.length) || lines.length);

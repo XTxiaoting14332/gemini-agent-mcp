@@ -323,6 +323,47 @@ async function run() {
     );
     assert.ok(JSON.parse(readRes.body.result.content[0].text).content.includes("v = 2"));
 
+    const pngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    const pngFile = path.join(tempWs1, "pixel.png");
+    fs.writeFileSync(pngFile, Buffer.from(pngBase64, "base64"));
+    const pngRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      { name: "read_file", arguments: { path: pngFile } },
+      customDevicePass
+    );
+    assert.equal(pngRes.body.result.isError, undefined);
+    const pngImageBlock = pngRes.body.result.content.find((b) => b.type === "image");
+    assert.ok(pngImageBlock);
+    assert.equal(pngImageBlock.mimeType, "image/png");
+    assert.equal(pngImageBlock.data, pngBase64);
+
+    const pdfBuf = Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n", "utf8");
+    const pdfFile = path.join(tempWs1, "sample.pdf");
+    fs.writeFileSync(pdfFile, pdfBuf);
+    const pdfRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      { name: "read_file", arguments: { path: pdfFile } },
+      customDevicePass
+    );
+    assert.equal(pdfRes.body.result.isError, undefined);
+    const pdfBlock = pdfRes.body.result.content.find((b) => b.type === "resource");
+    assert.ok(pdfBlock);
+    assert.equal(pdfBlock.resource.mimeType, "application/pdf");
+    assert.equal(pdfBlock.resource.blob, pdfBuf.toString("base64"));
+
+    const binFile = path.join(tempWs1, "raw.bin");
+    fs.writeFileSync(binFile, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01, 0x02]));
+    const binRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      { name: "read_file", arguments: { path: binFile } },
+      customDevicePass
+    );
+    assert.equal(binRes.body.result.isError, true);
+
     const grepRes = await mcpCall(
       cfg1.mcpUrl,
       "tools/call",
