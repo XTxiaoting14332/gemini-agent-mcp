@@ -30,6 +30,10 @@ const zhDict = {
   tabCommands: "命令",
   tabWorkspaces: "工作区",
   tabSettings: "设置",
+  navSectionSystem: "系统管理",
+  realtimeOnline: "实时在线",
+  deviceOffline: "设备离线",
+  lockSignOut: "锁定退出",
 
   // Overview
   onboardingTitle: "尚未接入任何设备",
@@ -194,6 +198,10 @@ const enDict: Record<keyof typeof zhDict, string> = {
   tabCommands: "Commands",
   tabWorkspaces: "Workspaces",
   tabSettings: "Settings",
+  navSectionSystem: "System",
+  realtimeOnline: "Live Online",
+  deviceOffline: "Device Offline",
+  lockSignOut: "Sign Out",
 
   onboardingTitle: "No devices connected yet",
   onboardingDescPrefix: "Start the local client binary on any machine. It will automatically register a unique Device ID, receive an independent",

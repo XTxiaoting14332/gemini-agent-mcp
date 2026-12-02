@@ -318,7 +318,7 @@ export default function App() {
     );
   }
 
-  const tabs: Array<{ id: TabId; label: string; icon: typeof LayoutDashboard; badge?: number }> = [
+  const primaryNav: Array<{ id: TabId; label: string; icon: typeof LayoutDashboard; badge?: number }> = [
     { id: "overview", label: t.tabOverview, icon: LayoutDashboard },
     { id: "diffs", label: t.tabDiffs, icon: FileDiff, badge: diffs.length || undefined },
     {
@@ -327,32 +327,135 @@ export default function App() {
       icon: Terminal,
       badge: status.pendingApprovalCount || undefined
     },
-    { id: "workspaces", label: t.tabWorkspaces, icon: FolderGit2 },
+    { id: "workspaces", label: t.tabWorkspaces, icon: FolderGit2 }
+  ];
+
+  const systemNav: Array<{ id: TabId; label: string; icon: typeof LayoutDashboard; badge?: number }> = [
     { id: "settings", label: t.tabSettings, icon: Settings }
   ];
 
+  const allTabs = [...primaryNav, ...systemNav];
+  const currentTabLabel = allTabs.find((item) => item.id === tab)?.label ?? t.tabOverview;
+
+  const renderSidebarButton = (item: (typeof allTabs)[number]) => {
+    const Icon = item.icon;
+    const active = tab === item.id;
+    return (
+      <button
+        key={item.id}
+        type="button"
+        onClick={() => setTab(item.id)}
+        className={`w-full flex items-center justify-between px-3 py-2 rounded-md text-[13px] font-medium border transition-colors cursor-pointer ${
+          active
+            ? "bg-[var(--bg-hover)] border-[var(--border-default)] text-[var(--text-heading)]"
+            : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-heading)] hover:bg-[var(--bg-subtle-hover)]"
+        }`}
+      >
+        <span className="flex items-center gap-2.5 min-w-0">
+          <Icon className="w-4 h-4 shrink-0" />
+          <span className="truncate">{item.label}</span>
+        </span>
+        {item.badge !== undefined && (
+          <span
+            className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono leading-none ${
+              item.id === "commands" && status.pendingApprovalCount > 0
+                ? "bg-amber-400 text-black font-semibold"
+                : "bg-[var(--bg-pill)] text-[var(--text-secondary)]"
+            }`}
+          >
+            {item.badge}
+          </span>
+        )}
+      </button>
+    );
+  };
+
   return (
-    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col">
-      {/* Top Header with Device Switcher, Lang & Theme Toggles */}
-      <header className="border-b border-[var(--border-default)] bg-[var(--bg-header)] backdrop-blur sticky top-0 z-20">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-4">
-          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-            <BrandLogo className="w-5 h-5 text-[var(--text-heading)] shrink-0" />
-            <span className="text-[14px] font-semibold tracking-tight text-[var(--text-heading)] hidden md:inline">
+    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex">
+      {/* Desktop Left Sidebar */}
+      <aside className="hidden md:flex md:w-[228px] shrink-0 h-screen sticky top-0 border-r border-[var(--border-default)] bg-[var(--bg-surface)] flex-col">
+        {/* Brand Header */}
+        <div className="h-14 px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <BrandLogo className="w-4 h-4 text-[var(--text-heading)] shrink-0" />
+            <span className="text-[13px] font-semibold tracking-tight text-[var(--text-heading)] truncate">
               gemini-agent-mcp
             </span>
-            <span className="text-[var(--border-default)] hidden md:inline">/</span>
+          </div>
+          {activeDevice && (
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium border shrink-0 ${
+                status.online
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                  : "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400"
+              }`}
+            >
+              {status.online ? t.online : t.offline}
+            </span>
+          )}
+        </div>
 
-            {/* Device Switcher Dropdown */}
-            <div className="relative min-w-0" ref={menuRef}>
+        {/* Navigation Links */}
+        <nav className="flex-1 px-3 py-3 space-y-1 overflow-y-auto">
+          {primaryNav.map(renderSidebarButton)}
+
+          <div className="pt-4 pb-1 px-3 text-[11px] font-medium text-[var(--text-faint)] uppercase tracking-wider">
+            {t.navSectionSystem}
+          </div>
+          {systemNav.map(renderSidebarButton)}
+        </nav>
+
+        {/* Sidebar Footer */}
+        <div className="p-3 border-t border-[var(--border-subtle)] space-y-2.5">
+          <div className="px-2.5 py-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                activeDevice
+                  ? status.online
+                    ? "bg-emerald-500 animate-pulse"
+                    : "bg-red-500"
+                  : "bg-[var(--text-faint)]"
+              }`}
+            />
+            <span className="truncate">
+              {activeDevice ? (status.online ? t.realtimeOnline : t.deviceOffline) : t.noDevices}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full h-8 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-heading)] hover:border-[var(--border-hover)] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>{t.lockSignOut}</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Right Workspace Column */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Bar */}
+        <header className="h-14 border-b border-[var(--border-default)] bg-[var(--bg-header)] backdrop-blur sticky top-0 z-20 px-4 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <BrandLogo className="w-5 h-5 text-[var(--text-heading)] shrink-0 md:hidden" />
+            <h1 className="hidden md:block text-[15px] font-semibold tracking-tight text-[var(--text-heading)] truncate">
+              {currentTabLabel}
+            </h1>
+
+            {/* Device Switcher Dropdown (inline in topbar) */}
+            <div className="relative min-w-0 md:ml-2" ref={menuRef}>
               <button
                 type="button"
                 onClick={() => setDeviceMenuOpen((v) => !v)}
-                className="h-8 px-2.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--border-hover)] inline-flex items-center gap-2 text-[12px] text-[var(--text-heading)] max-w-[180px] sm:max-w-[260px] cursor-pointer"
+                className="h-8 px-2.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] hover:border-[var(--border-hover)] inline-flex items-center gap-2 text-[12px] text-[var(--text-heading)] max-w-[175px] sm:max-w-[240px] cursor-pointer"
               >
                 <span
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    activeDevice ? (status.online ? "bg-emerald-500" : "bg-red-500") : "bg-[var(--text-faint)]"
+                    activeDevice
+                      ? status.online
+                        ? "bg-emerald-500"
+                        : "bg-red-500"
+                      : "bg-[var(--text-faint)]"
                   }`}
                 />
                 <span className="truncate font-medium">
@@ -421,16 +524,16 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {activeDevice && (
               <span
-                className={`hidden xs:inline-flex px-2 sm:px-2.5 py-0.5 rounded-full text-[11px] font-mono border ${
+                className={`hidden sm:inline-flex px-2.5 py-0.5 rounded-full text-[11px] font-mono border ${
                   status.executionMode === "auto"
                     ? "border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
                     : "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
                 }`}
               >
-                <span className="hidden sm:inline">{t.modePrefix}</span>
+                {t.modePrefix}
                 {status.executionMode}
               </span>
             )}
@@ -456,102 +559,65 @@ export default function App() {
 
             <button
               onClick={handleLogout}
-              className="h-8 px-2 sm:px-2.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text-heading)] hover:border-[var(--border-hover)] inline-flex items-center gap-1.5 cursor-pointer"
+              className="md:hidden h-8 px-2 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] text-[12px] text-[var(--text-muted)] hover:text-[var(--text-heading)] hover:border-[var(--border-hover)] inline-flex items-center justify-center cursor-pointer"
               title={t.signOut}
             >
               <LogOut className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{t.signOut}</span>
             </button>
           </div>
-        </div>
+        </header>
 
-        {/* Desktop Sub-navigation Tabs */}
-        <div className="hidden sm:flex max-w-7xl mx-auto px-6 items-center gap-6 overflow-x-auto">
-          {tabs.map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                onClick={() => setTab(item.id)}
-                className={`relative py-3 text-[13px] font-medium inline-flex items-center gap-2 whitespace-nowrap transition-colors cursor-pointer ${
-                  active
-                    ? "text-[var(--text-heading)]"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-heading)]"
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                {item.label}
-                {item.badge !== undefined && (
-                  <span
-                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                      item.id === "commands" && status.pendingApprovalCount > 0
-                        ? "bg-amber-400 text-black font-semibold"
-                        : "bg-[var(--bg-pill)] text-[var(--text-secondary)]"
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
-                )}
-                {active && (
-                  <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[var(--text-heading)] rounded-full" />
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </header>
-
-      {/* Main Content */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 pt-5 pb-24 sm:py-6">
-        {tab === "overview" && (
-          <OverviewTab
-            activeDevice={activeDevice}
-            status={status}
-            settings={settings}
-            globalSettings={globalSettings}
-            activities={activities}
-            onRevealDeviceToken={handleRevealDeviceToken}
-            onRevealClientToken={handleRevealClientToken}
-            onSwitchMode={handleSwitchMode}
-            onNavigate={setTab}
-          />
-        )}
-        {tab === "diffs" && <DiffsTab diffs={diffs} />}
-        {tab === "commands" && (
-          <CommandsTab commands={commands} onResolveCommand={handleResolveCommand} />
-        )}
-        {tab === "workspaces" &&
-          (effectiveDeviceId ? (
-            <WorkspacesTab
-              deviceId={effectiveDeviceId}
-              workspaces={workspaces}
-              clientOnline={status.online}
-              onRefresh={() => loadDeviceData(effectiveDeviceId)}
+        {/* Main Content */}
+        <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-5 pb-24 md:py-6">
+          {tab === "overview" && (
+            <OverviewTab
+              activeDevice={activeDevice}
+              status={status}
+              settings={settings}
+              globalSettings={globalSettings}
+              activities={activities}
+              onRevealDeviceToken={handleRevealDeviceToken}
+              onRevealClientToken={handleRevealClientToken}
+              onSwitchMode={handleSwitchMode}
+              onNavigate={setTab}
             />
-          ) : (
-            <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] py-16 text-center text-[13px] text-[var(--text-muted)]">
-              {t.connectDeviceFirstWs}
-            </div>
-          ))}
-        {tab === "settings" && (
-          <SettingsTab
-            activeDevice={activeDevice}
-            settings={settings}
-            globalSettings={globalSettings}
-            onSettingsUpdated={setSettings}
-            onGlobalSettingsUpdated={setGlobalSettings}
-          />
-        )}
-      </main>
+          )}
+          {tab === "diffs" && <DiffsTab diffs={diffs} />}
+          {tab === "commands" && (
+            <CommandsTab commands={commands} onResolveCommand={handleResolveCommand} />
+          )}
+          {tab === "workspaces" &&
+            (effectiveDeviceId ? (
+              <WorkspacesTab
+                deviceId={effectiveDeviceId}
+                workspaces={workspaces}
+                clientOnline={status.online}
+                onRefresh={() => loadDeviceData(effectiveDeviceId)}
+              />
+            ) : (
+              <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] py-16 text-center text-[13px] text-[var(--text-muted)]">
+                {t.connectDeviceFirstWs}
+              </div>
+            ))}
+          {tab === "settings" && (
+            <SettingsTab
+              activeDevice={activeDevice}
+              settings={settings}
+              globalSettings={globalSettings}
+              onSettingsUpdated={setSettings}
+              onGlobalSettingsUpdated={setGlobalSettings}
+            />
+          )}
+        </main>
+      </div>
 
       {/* Mobile Bottom Tab Bar */}
       <nav
         aria-label="Mobile navigation"
-        className="sm:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[var(--border-default)] bg-[var(--bg-header)] backdrop-blur pb-[env(safe-area-inset-bottom)]"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-[var(--border-default)] bg-[var(--bg-header)] backdrop-blur pb-[env(safe-area-inset-bottom)]"
       >
         <div className="grid grid-cols-5 h-14">
-          {tabs.map((item) => {
+          {allTabs.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
             return (
