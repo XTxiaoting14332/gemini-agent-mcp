@@ -72,6 +72,38 @@ func isInteractiveTTY() bool {
 	return (inInfo.Mode()&os.ModeCharDevice) != 0 && (outInfo.Mode()&os.ModeCharDevice) != 0
 }
 
+func normalizeServerURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "https://" + trimmed
+	}
+	return strings.TrimRight(trimmed, "/")
+}
+
+func promptLine(reader *bufio.Reader, label string, required bool, defaultVal string) (string, bool) {
+	for {
+		fmt.Printf("\n%s\n> ", label)
+		line, err := reader.ReadString('\n')
+		val := strings.TrimSpace(strings.ReplaceAll(line, "\r", ""))
+		if val == "" && defaultVal != "" {
+			return defaultVal, true
+		}
+		if val != "" {
+			return val, true
+		}
+		if err != nil {
+			return "", false
+		}
+		if !required {
+			return "", true
+		}
+		fmt.Println("  Value cannot be empty. Please try again (Ctrl+C to cancel).")
+	}
+}
+
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if strings.TrimSpace(v) != "" {
@@ -117,24 +149,34 @@ func main() {
 	prompted := false
 	if (serverURL == "" || clientToken == "") && isInteractiveTTY() {
 		reader := bufio.NewReader(os.Stdin)
-		fmt.Println("\nFirst-time setup for Gemini MCP Client:")
+		fmt.Println("\nFirst-time setup for Gemini MCP Client")
 		if serverURL == "" {
-			fmt.Print("Server URL (e.g. https://your-gateway.example.com): ")
-			line, _ := reader.ReadString('\n')
-			serverURL = strings.TrimSpace(line)
+			val, ok := promptLine(reader, "[1/3] Server URL (e.g. https://your-gateway.example.com)", true, "")
+			if !ok {
+				fmt.Fprintln(os.Stderr, "\nSetup cancelled.")
+				os.Exit(1)
+			}
+			serverURL = val
 		}
 		if clientToken == "" {
-			fmt.Print("Client Token (from WebUI Settings): ")
-			line, _ := reader.ReadString('\n')
-			clientToken = strings.TrimSpace(line)
+			val, ok := promptLine(reader, "[2/3] Client Token (from WebUI Settings)", true, "")
+			if !ok {
+				fmt.Fprintln(os.Stderr, "\nSetup cancelled.")
+				os.Exit(1)
+			}
+			clientToken = val
 		}
-		fmt.Printf("Device Name [%s]: ", deviceName)
-		line, _ := reader.ReadString('\n')
-		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			deviceName = trimmed
+		val, ok := promptLine(reader, fmt.Sprintf("[3/3] Device Name [default: %s]", deviceName), false, deviceName)
+		if !ok {
+			fmt.Fprintln(os.Stderr, "\nSetup cancelled.")
+			os.Exit(1)
 		}
+		deviceName = val
+		fmt.Println()
 		prompted = true
 	}
+
+	serverURL = normalizeServerURL(serverURL)
 
 	shouldSave := command == "init" || bools["save"] || !fileExists || prompted
 

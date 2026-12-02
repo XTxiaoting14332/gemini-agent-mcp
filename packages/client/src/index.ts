@@ -59,6 +59,39 @@ Options:
 `);
 }
 
+function normalizeServerUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "";
+  }
+  const withScheme = trimmed.includes("://") ? trimmed : `https://${trimmed}`;
+  return withScheme.replace(/\/+$/, "");
+}
+
+async function promptLine(
+  rl: readline.Interface,
+  label: string,
+  required: boolean,
+  defaultVal = ""
+): Promise<string> {
+  while (true) {
+    process.stdout.write(`\n${label}\n`);
+    try {
+      const answer = (await rl.question("> ")).replace(/\r/g, "").trim();
+      if (!answer && defaultVal) {
+        return defaultVal;
+      }
+      if (answer || !required) {
+        return answer;
+      }
+      console.log("  Value cannot be empty. Please try again (Ctrl+C to cancel).");
+    } catch {
+      console.error("\nSetup cancelled.");
+      process.exit(1);
+    }
+  }
+}
+
 async function promptMissingConfig(
   currentUrl: string,
   currentToken: string,
@@ -69,14 +102,24 @@ async function promptMissingConfig(
     output: process.stdout
   });
   try {
-    console.log("\nFirst-time setup for Gemini MCP Client:\n");
-    const url = currentUrl || (await rl.question("Server URL (e.g. https://your-gateway.example.com): ")).trim();
-    const token = currentToken || (await rl.question("Client Token (from WebUI Settings): ")).trim();
-    const nameInput = (await rl.question(`Device Name [${currentName}]: `)).trim();
+    console.log("\nFirst-time setup for Gemini MCP Client");
+    const url =
+      currentUrl ||
+      (await promptLine(rl, "[1/3] Server URL (e.g. https://your-gateway.example.com)", true));
+    const token =
+      currentToken ||
+      (await promptLine(rl, "[2/3] Client Token (from WebUI Settings)", true));
+    const name = await promptLine(
+      rl,
+      `[3/3] Device Name [default: ${currentName}]`,
+      false,
+      currentName
+    );
+    console.log("");
     return {
       url,
       token,
-      name: nameInput || currentName
+      name: name || currentName
     };
   } finally {
     rl.close();
@@ -128,6 +171,8 @@ async function main(): Promise<void> {
     name = answers.name;
     prompted = true;
   }
+
+  url = normalizeServerUrl(url);
 
   const shouldSave = command === "init" || flags.save === true || !fileExists || prompted;
 
