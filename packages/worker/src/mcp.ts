@@ -205,6 +205,66 @@ async function handleToolCall(
     return mcpTextResult({ workspaces });
   }
 
+  if (name === "manage_todo_list") {
+    const action = typeof args.action === "string" ? args.action.trim() : "";
+    if (action !== "set" && action !== "update" && action !== "get" && action !== "clear") {
+      return mcpTextResult(
+        { error: "Parameter 'action' must be one of: set, update, get, clear" },
+        true
+      );
+    }
+    const items = Array.isArray(args.items)
+      ? (args.items as Array<{
+          id?: string;
+          title?: string;
+          status?: "pending" | "in_progress" | "completed" | "blocked";
+          note?: string;
+        }>)
+      : undefined;
+    const todoList = await hub.manageTodoList({
+      action,
+      ...(typeof args.title === "string" ? { title: args.title } : {}),
+      ...(items ? { items } : {})
+    });
+    const completedCount = todoList.items.filter((i) => i.status === "completed").length;
+    const allCompleted =
+      (action === "set" || action === "update") &&
+      todoList.items.length > 0 &&
+      completedCount === todoList.items.length;
+    return mcpTextResult({
+      todo_list: todoList,
+      completed_count: completedCount,
+      total_count: todoList.items.length,
+      ...(allCompleted
+        ? {
+            instruction_to_assistant:
+              "All todo items are completed. Call manage_todo_list with action='clear' before sending your final reply to clear the finished checklist."
+          }
+        : {})
+    });
+  }
+
+  const isMutatingTool =
+    name === "write_file" ||
+    name === "edit_file" ||
+    name === "delete_file" ||
+    (name === "run_command" && args.user_approved !== true);
+  if (isMutatingTool) {
+    const gate = await hub.checkAndRecordTodoGate();
+    if (!gate.allowed) {
+      return mcpTextResult(
+        {
+          status: "TODO_LIST_REQUIRED",
+          error: "Long/multi-step task detected without an active todo list.",
+          recent_untracked_mutations: gate.recentMutations,
+          instruction_to_assistant:
+            "STOP. Before continuing this multi-step task, call manage_todo_list with action='set', a concise title, and your ordered checklist items (marking the current step 'in_progress'). Then retry this tool call. Update items as you complete them and call action='clear' when finished."
+        },
+        true
+      );
+    }
+  }
+
   if (name === "reject_command") {
     const approvalId = typeof args.approval_id === "string" ? args.approval_id.trim() : "";
     if (!approvalId) {
@@ -441,7 +501,7 @@ async function processSingleRpc(
             version: "1.0.0"
           },
           instructions:
-            "Remote local-machine coding harness connected via WebSocket Relay. Always call list_workspaces first to inspect registered local workspace paths. In 'auto' mode, evaluate command risk honestly and ask the user to reply '允许' or '拒绝' whenever run_command returns APPROVAL_REQUIRED."
+            "Remote local-machine coding harness connected via WebSocket Relay. Always call list_workspaces first to inspect registered local workspace paths. Simple 1-2 step tasks need no todo list; for multi-step/long tasks (3+ steps, multi-file changes, refactors), create a checklist first with manage_todo_list (action='set') before modifying files or running commands, update step statuses as you progress, and ALWAYS call manage_todo_list(action='clear') immediately when all steps are completed before giving your final answer. In 'auto' mode, evaluate command risk honestly and ask the user to reply '允许' or '拒绝' whenever run_command returns APPROVAL_REQUIRED."
         })
       };
     }
@@ -537,7 +597,7 @@ async function processSingleRpc(
                 role: "user",
                 content: {
                   type: "text",
-                  text: "First call list_workspaces to discover allowed directories. Use read_file, grep_search, write_file, and edit_file for code changes, and run_command with accurate risk_level assessment."
+                  text: "First call list_workspaces to discover allowed directories. For simple 1-2 step tasks, use read_file, grep_search, write_file, edit_file, and run_command directly. For longer multi-step tasks, call manage_todo_list (action='set') first to display progress in the WebUI, keep steps updated, and clear when finished."
                 }
               }
             ]

@@ -6,6 +6,7 @@ import {
   Languages,
   Laptop,
   LayoutDashboard,
+  ListTodo,
   LogOut,
   Moon,
   Settings,
@@ -22,6 +23,7 @@ import type {
   GlobalSettings,
   PublicSettings,
   SystemStatus,
+  TodoListState,
   UiEvent,
   Workspace
 } from "@gemini-mcp/shared";
@@ -75,6 +77,7 @@ export default function App() {
   const [diffs, setDiffs] = useState<DiffRecord[]>([]);
   const [commands, setCommands] = useState<CommandRecord[]>([]);
   const [activities, setActivities] = useState<ActivityRecord[]>([]);
+  const [todoList, setTodoList] = useState<TodoListState>({ title: "", items: [], updatedAt: null });
 
   const wsRef = useRef<WebSocket | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -113,15 +116,17 @@ export default function App() {
       setDiffs([]);
       setCommands([]);
       setActivities([]);
+      setTodoList({ title: "", items: [], updatedAt: null });
       return;
     }
-    const [st, cfg, ws, df, cmd, act] = await Promise.all([
+    const [st, cfg, ws, df, cmd, act, td] = await Promise.all([
       api.getStatus(devId),
       api.getSettings(devId, false),
       api.listWorkspaces(devId),
       api.listDiffs(devId, 100),
       api.listCommands(devId, 100),
-      api.listActivities(devId, 100)
+      api.listActivities(devId, 100),
+      api.getTodoList(devId)
     ]);
     setStatus(st);
     setSettings((prev) =>
@@ -133,6 +138,7 @@ export default function App() {
     setDiffs(df.diffs);
     setCommands(cmd.commands);
     setActivities(act.activities);
+    setTodoList(td.todoList);
   }, []);
 
   useEffect(() => {
@@ -197,12 +203,14 @@ export default function App() {
             diffs: DiffRecord[];
             commands: CommandRecord[];
             activities: ActivityRecord[];
+            todoList?: TodoListState;
           };
           setStatus(snap.status);
           setWorkspaces(snap.workspaces);
           setDiffs(snap.diffs);
           setCommands(snap.commands);
           setActivities(snap.activities);
+          if (snap.todoList) setTodoList(snap.todoList);
         } else if (parsed.type === "status_changed") {
           setStatus(parsed.payload as SystemStatus);
           loadGlobal().catch(() => {});
@@ -223,6 +231,8 @@ export default function App() {
         } else if (parsed.type === "activity_created") {
           const item = parsed.payload as ActivityRecord;
           setActivities((prev) => [item, ...prev].slice(0, 100));
+        } else if (parsed.type === "todo_updated") {
+          setTodoList(parsed.payload as TodoListState);
         } else if (parsed.type === "settings_updated") {
           const incoming = parsed.payload as PublicSettings;
           setSettings((prev) =>
@@ -297,6 +307,12 @@ export default function App() {
     const res = await api.revertDiff(effectiveDeviceId, diffId);
     setDiffs(res.diffs);
     setStatus(await api.getStatus(effectiveDeviceId));
+  }
+
+  async function handleClearTodoList() {
+    if (!effectiveDeviceId) return;
+    const res = await api.clearTodoList(effectiveDeviceId);
+    setTodoList(res.todoList);
   }
 
   async function handleRevealDeviceToken() {
@@ -534,6 +550,19 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {todoList.items.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setTab("overview")}
+                title={todoList.title || t.taskProgressTitle}
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono border border-sky-500/35 bg-sky-500/10 text-sky-600 dark:text-sky-400 hover:bg-sky-500/15 cursor-pointer"
+              >
+                <ListTodo className="w-3 h-3" />
+                <span>
+                  {todoList.items.filter((i) => i.status === "completed").length}/{todoList.items.length}
+                </span>
+              </button>
+            )}
             {activeDevice && (
               <span
                 className={`hidden sm:inline-flex px-2.5 py-0.5 rounded-full text-[11px] font-mono border ${
@@ -585,9 +614,11 @@ export default function App() {
               settings={settings}
               globalSettings={globalSettings}
               activities={activities}
+              todoList={todoList}
               onRevealDeviceToken={handleRevealDeviceToken}
               onRevealClientToken={handleRevealClientToken}
               onSwitchMode={handleSwitchMode}
+              onClearTodoList={handleClearTodoList}
               onNavigate={setTab}
             />
           )}

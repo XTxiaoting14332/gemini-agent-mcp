@@ -427,8 +427,44 @@ async function run() {
     assert.ok(revertedContent.includes("v = 1"));
     assert.ok(!revertedContent.includes("v = 2"));
 
-    // Verify per-file 5-snapshot retention limit (6 edits to the same file -> 5 keep canRevert=true, oldest pruned)
+    // Verify long-task guardrail: 3rd mutation without an active todo list must return TODO_LIST_REQUIRED
     const capFile = path.join(tempWs1, "cap.txt");
+    const blockedMut = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      { name: "write_file", arguments: { path: capFile, content: "blocked?\n" } },
+      customDevicePass
+    );
+    assert.equal(blockedMut.body.result.isError, true);
+    assert.equal(JSON.parse(blockedMut.body.result.content[0].text).status, "TODO_LIST_REQUIRED");
+
+    // Set active todo list via MCP & verify via REST endpoint
+    const todoSetRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      {
+        name: "manage_todo_list",
+        arguments: {
+          action: "set",
+          title: "Update cap.txt versions",
+          items: [
+            { id: "1", title: "Write cap iterations", status: "in_progress" },
+            { id: "2", title: "Verify retention cap", status: "pending" }
+          ]
+        }
+      },
+      customDevicePass
+    );
+    assert.equal(todoSetRes.body.result.isError, undefined);
+    const todoRestRes = await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/todos`, {
+      headers: { Cookie: cookieHeader }
+    });
+    assert.equal(todoRestRes.status, 200);
+    const todoRestJson = await todoRestRes.json();
+    assert.equal(todoRestJson.todoList.items.length, 2);
+    assert.equal(todoRestJson.todoList.title, "Update cap.txt versions");
+
+    // Verify per-file 5-snapshot retention limit (6 edits to the same file -> 5 keep canRevert=true, oldest pruned)
     for (let i = 0; i < 6; i++) {
       const capWrite = await mcpCall(
         cfg1.mcpUrl,
@@ -446,6 +482,41 @@ async function run() {
     assert.equal(capDiffs.length, 6);
     assert.equal(capDiffs.filter((d) => d.canRevert).length, 5);
     assert.equal(capDiffs[capDiffs.length - 1].canRevert, false);
+
+    // Update & get todo progress
+    const todoUpdateRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      {
+        name: "manage_todo_list",
+        arguments: {
+          action: "update",
+          items: [
+            { id: "1", status: "completed", note: "6 writes done" },
+            { id: "2", status: "in_progress" }
+          ]
+        }
+      },
+      customDevicePass
+    );
+    assert.equal(JSON.parse(todoUpdateRes.body.result.content[0].text).completed_count, 1);
+
+    const todoGetRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      { name: "manage_todo_list", arguments: { action: "get" } },
+      customDevicePass
+    );
+    assert.equal(JSON.parse(todoGetRes.body.result.content[0].text).todo_list.items[0].status, "completed");
+
+    // Clear todo list & verify empty
+    const todoClearRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      { name: "manage_todo_list", arguments: { action: "clear" } },
+      customDevicePass
+    );
+    assert.equal(JSON.parse(todoClearRes.body.result.content[0].text).todo_list.items.length, 0);
 
     console.log("7. Testing AUTO & BYPASS command execution on Device 1...");
     const safeCmd = await mcpCall(
@@ -505,6 +576,20 @@ async function run() {
       body: JSON.stringify({ executionMode: "bypass" })
     });
 
+    await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      {
+        name: "manage_todo_list",
+        arguments: {
+          action: "set",
+          title: "Bypass command test",
+          items: [{ id: "1", title: "Create sub2", status: "in_progress" }]
+        }
+      },
+      customDevicePass
+    );
+
     const bypassCmd = await mcpCall(
       cfg1.mcpUrl,
       "tools/call",
@@ -520,6 +605,13 @@ async function run() {
       customDevicePass
     );
     assert.equal(JSON.parse(bypassCmd.body.result.content[0].text).status, "bypassed");
+
+    const delTodoRes = await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/todos`, {
+      method: "DELETE",
+      headers: { Cookie: cookieHeader }
+    });
+    assert.equal(delTodoRes.status, 200);
+    assert.equal((await delTodoRes.json()).todoList.items.length, 0);
 
     console.log("ALL MULTI-DEVICE E2E CHECKS PASSED!");
   } finally {

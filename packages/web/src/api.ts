@@ -7,6 +7,7 @@ import type {
   GlobalSettings,
   PublicSettings,
   SystemStatus,
+  TodoListState,
   Workspace
 } from "@gemini-mcp/shared";
 
@@ -151,7 +152,15 @@ export const api = {
     }),
 
   listActivities: (deviceId: string, limit = 100) =>
-    requestJson<{ activities: ActivityRecord[] }>(`${devBase(deviceId)}/activities?limit=${limit}`)
+    requestJson<{ activities: ActivityRecord[] }>(`${devBase(deviceId)}/activities?limit=${limit}`),
+
+  getTodoList: (deviceId: string) =>
+    requestJson<{ todoList: TodoListState }>(`${devBase(deviceId)}/todos`),
+
+  clearTodoList: (deviceId: string) =>
+    requestJson<{ todoList: TodoListState }>(`${devBase(deviceId)}/todos`, {
+      method: "DELETE"
+    })
 };
 
 export function formatRelativeTime(ts: number, lang: "zh" | "en" = "en"): string {

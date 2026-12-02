@@ -205,6 +205,14 @@ async function handleDeviceScopedApi(
     return Response.json({ activities: await hub.listActivities(limit) });
   }
 
+  if (subPath === "/todos" && request.method === "GET") {
+    return Response.json({ todoList: await hub.getTodoList() });
+  }
+
+  if (subPath === "/todos" && request.method === "DELETE") {
+    return Response.json({ todoList: await hub.manageTodoList({ action: "clear" }) });
+  }
+
   return Response.json({ error: "Not Found" }, { status: 404 });
 }
 

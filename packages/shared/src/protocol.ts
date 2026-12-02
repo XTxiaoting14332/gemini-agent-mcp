@@ -172,6 +172,21 @@ export interface ToolResponsePayload {
 export type WsClientMessage = ClientHelloPayload | ToolResponsePayload;
 export type WsServerToClientMessage = ToolRequestPayload | DeviceAssignedPayload;
 
+export type TodoItemStatus = "pending" | "in_progress" | "completed" | "blocked";
+
+export interface TodoItem {
+  id: string;
+  title: string;
+  status: TodoItemStatus;
+  note?: string;
+}
+
+export interface TodoListState {
+  title: string;
+  items: TodoItem[];
+  updatedAt: number | null;
+}
+
 export interface UiEvent {
   type:
     | "snapshot"
@@ -181,7 +196,8 @@ export interface UiEvent {
     | "command_updated"
     | "workspace_updated"
     | "settings_updated"
-    | "activity_created";
+    | "activity_created"
+    | "todo_updated";
   payload: unknown;
 }
 
@@ -488,6 +504,52 @@ export const MCP_TOOLS: McpToolDefinition[] = [
       type: "object",
       properties: {},
       additionalProperties: false
+    }
+  },
+  {
+    name: "manage_todo_list",
+    description:
+      "Manage the live task todo list displayed in the WebUI. Simple 1-2 step tasks do NOT need a todo list, whereas multi-step/long tasks (3+ steps, multiple file edits, refactors, feature builds) MUST first call manage_todo_list with action='set' before writing/editing/deleting files or running commands. Update progress with action='update' or 'set' as steps finish or change, and ALWAYS call action='clear' immediately once all steps are done (do not leave finished checklists lingering). The gateway enforces this after 2 mutating calls without an active todo list.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["set", "update", "get", "clear"],
+          description: "Operation to perform on the device's active todo list."
+        },
+        title: {
+          type: "string",
+          description: "Short summary title of the overall task (for 'set' or optional update)."
+        },
+        items: {
+          type: "array",
+          description: "Ordered list of todo items (required for 'set', partial patches for 'update').",
+          items: {
+            type: "object",
+            properties: {
+              id: {
+                type: "string",
+                description: "Item identifier (defaults to 1-based index if omitted)."
+              },
+              title: {
+                type: "string",
+                description: "Short step description."
+              },
+              status: {
+                type: "string",
+                enum: ["pending", "in_progress", "completed", "blocked"],
+                description: "Step status."
+              },
+              note: {
+                type: "string",
+                description: "Optional brief note or blocker reason."
+              }
+            }
+          }
+        }
+      },
+      required: ["action"]
     }
   }
 ];

@@ -11,6 +11,9 @@ import type {
   PublicSettings,
   RiskLevel,
   SystemStatus,
+  TodoItem,
+  TodoItemStatus,
+  TodoListState,
   ToolRequestPayload,
   ToolResponsePayload,
   UiEvent,
@@ -95,6 +98,15 @@ const MAX_OUTPUT_CHARS = 32_000;
 const MAX_SNAPSHOT_BYTES = 256 * 1024;
 const MAX_SNAPSHOTS_PER_FILE = 5;
 const MAX_SNAPSHOTS_PER_DEVICE = 30;
+const MAX_TODO_ITEMS = 50;
+const TODO_GATE_WINDOW_MS = 15 * 60 * 1000;
+
+function normalizeTodoStatus(raw: unknown): TodoItemStatus {
+  if (raw === "in_progress" || raw === "completed" || raw === "blocked" || raw === "pending") {
+    return raw;
+  }
+  return "pending";
+}
 
 function truncateOutput(text: string): string {
   if (text.length <= MAX_OUTPUT_CHARS) {
@@ -444,7 +456,8 @@ export class RelayHub extends DurableObject<Env> {
         workspaces: await this.listWorkspaces(),
         diffs: await this.listDiffs(50),
         commands: await this.listCommands(50),
-        activities: await this.listActivities(50)
+        activities: await this.listActivities(50),
+        todoList: await this.getTodoList()
       };
       serverSocket.send(JSON.stringify({ type: "snapshot", payload: snapshot } satisfies UiEvent));
       return new Response(null, { status: 101, webSocket: clientSocket });
@@ -644,6 +657,179 @@ export class RelayHub extends DurableObject<Env> {
     this.broadcastUi({ type: "settings_updated", payload: await this.getSettings(false) });
     this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
     return updated;
+  }
+
+  async getTodoList(): Promise<TodoListState> {
+    const raw = this.getSetting("todo_list");
+    if (!raw) {
+      return { title: "", items: [], updatedAt: null };
+    }
+    try {
+      const parsed = JSON.parse(raw) as Partial<TodoListState>;
+      const items = Array.isArray(parsed.items)
+        ? parsed.items
+            .slice(0, MAX_TODO_ITEMS)
+            .map((it, idx) => ({
+              id: typeof it.id === "string" && it.id.trim() ? it.id.trim() : String(idx + 1),
+              title: typeof it.title === "string" ? it.title : "",
+              status: normalizeTodoStatus(it.status),
+              ...(typeof it.note === "string" && it.note.trim() ? { note: it.note.trim() } : {})
+            }))
+            .filter((it) => it.title.length > 0)
+        : [];
+      return {
+        title: typeof parsed.title === "string" ? parsed.title : "",
+        items,
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : null
+      };
+    } catch {
+      return { title: "", items: [], updatedAt: null };
+    }
+  }
+
+  async manageTodoList(input: {
+    action: "set" | "update" | "get" | "clear";
+    title?: string;
+    items?: Array<{ id?: string; title?: string; status?: TodoItemStatus; note?: string }>;
+  }): Promise<TodoListState> {
+    const current = await this.getTodoList();
+    if (input.action === "get") {
+      return current;
+    }
+
+    if (input.action === "clear") {
+      const cleared: TodoListState = { title: "", items: [], updatedAt: Date.now() };
+      this.setSetting("todo_list", JSON.stringify(cleared));
+      this.setSetting("untracked_mutations", "[]");
+      this.addActivity("settings", "Todo list cleared", "Cleared active task checklist", "info");
+      this.broadcastUi({ type: "todo_updated", payload: cleared });
+      return cleared;
+    }
+
+    if (input.action === "set") {
+      const rawItems = Array.isArray(input.items) ? input.items : [];
+      const normalized: TodoItem[] = rawItems
+        .slice(0, MAX_TODO_ITEMS)
+        .map((it, idx) => ({
+          id: typeof it.id === "string" && it.id.trim() ? it.id.trim() : String(idx + 1),
+          title: typeof it.title === "string" ? it.title.trim() : "",
+          status: normalizeTodoStatus(it.status),
+          ...(typeof it.note === "string" && it.note.trim() ? { note: it.note.trim() } : {})
+        }))
+        .filter((it) => it.title.length > 0);
+      if (normalized.length === 0) {
+        throw new Error("manage_todo_list action='set' requires at least 1 item with a non-empty title");
+      }
+      const nextState: TodoListState = {
+        title:
+          typeof input.title === "string" && input.title.trim()
+            ? input.title.trim()
+            : current.title || "Task Plan",
+        items: normalized,
+        updatedAt: Date.now()
+      };
+      this.setSetting("todo_list", JSON.stringify(nextState));
+      this.setSetting("untracked_mutations", "[]");
+      this.addActivity(
+        "settings",
+        `Task plan set (${normalized.length} steps)`,
+        nextState.title,
+        "info"
+      );
+      this.broadcastUi({ type: "todo_updated", payload: nextState });
+      return nextState;
+    }
+
+    // action === "update"
+    const patches = Array.isArray(input.items) ? input.items : [];
+    const nextItems = current.items.map((it) => ({ ...it }));
+    for (const patch of patches) {
+      const patchId = typeof patch.id === "string" && patch.id.trim() ? patch.id.trim() : "";
+      const patchTitle = typeof patch.title === "string" ? patch.title.trim() : "";
+      let idx = -1;
+      if (patchId) {
+        idx = nextItems.findIndex((it) => it.id === patchId);
+      }
+      if (idx === -1 && patchTitle) {
+        idx = nextItems.findIndex((it) => it.title === patchTitle);
+      }
+      if (idx >= 0) {
+        const existing = nextItems[idx]!;
+        nextItems[idx] = {
+          id: existing.id,
+          title: patchTitle || existing.title,
+          status: patch.status !== undefined ? normalizeTodoStatus(patch.status) : existing.status,
+          ...(patch.note !== undefined
+            ? patch.note.trim()
+              ? { note: patch.note.trim() }
+              : {}
+            : existing.note
+              ? { note: existing.note }
+              : {})
+        };
+      } else if (patchTitle && nextItems.length < MAX_TODO_ITEMS) {
+        nextItems.push({
+          id: patchId || String(nextItems.length + 1),
+          title: patchTitle,
+          status: normalizeTodoStatus(patch.status),
+          ...(typeof patch.note === "string" && patch.note.trim() ? { note: patch.note.trim() } : {})
+        });
+      }
+    }
+
+    const nextState: TodoListState = {
+      title:
+        typeof input.title === "string" && input.title.trim()
+          ? input.title.trim()
+          : current.title || "Task Plan",
+      items: nextItems,
+      updatedAt: Date.now()
+    };
+    this.setSetting("todo_list", JSON.stringify(nextState));
+    const completed = nextItems.filter((it) => it.status === "completed").length;
+    this.addActivity(
+      "settings",
+      `Task progress ${completed}/${nextItems.length}`,
+      nextState.title,
+      completed === nextItems.length && nextItems.length > 0 ? "success" : "info"
+    );
+    this.broadcastUi({ type: "todo_updated", payload: nextState });
+    return nextState;
+  }
+
+  async checkAndRecordTodoGate(): Promise<{ allowed: boolean; recentMutations: number }> {
+    const todo = await this.getTodoList();
+    if (todo.items.length > 0) {
+      if (this.getSetting("untracked_mutations") !== "[]") {
+        this.setSetting("untracked_mutations", "[]");
+      }
+      return { allowed: true, recentMutations: 0 };
+    }
+
+    const now = Date.now();
+    let recent: number[] = [];
+    const raw = this.getSetting("untracked_mutations");
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          recent = parsed.filter(
+            (ts): ts is number => typeof ts === "number" && now - ts < TODO_GATE_WINDOW_MS
+          );
+        }
+      } catch {
+        recent = [];
+      }
+    }
+
+    if (recent.length >= 2) {
+      this.setSetting("untracked_mutations", JSON.stringify(recent.slice(-10)));
+      return { allowed: false, recentMutations: recent.length };
+    }
+
+    const updated = [...recent, now].slice(-10);
+    this.setSetting("untracked_mutations", JSON.stringify(updated));
+    return { allowed: true, recentMutations: updated.length };
   }
 
   async disconnectAllSockets(): Promise<void> {

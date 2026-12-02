@@ -1,15 +1,20 @@
 import { useState } from "react";
 import {
   Activity,
+  AlertCircle,
   Check,
+  CheckCircle2,
+  Circle,
   Copy,
   Eye,
   EyeOff,
   FileDiff,
   FolderGit2,
   Laptop,
+  ListTodo,
   Shield,
   Terminal,
+  Trash2,
   Zap
 } from "lucide-react";
 import type {
@@ -18,7 +23,8 @@ import type {
   ExecutionMode,
   GlobalSettings,
   PublicSettings,
-  SystemStatus
+  SystemStatus,
+  TodoListState
 } from "@gemini-mcp/shared";
 import { formatRelativeTime } from "../api.js";
 import { useI18n } from "../i18n.js";
@@ -29,9 +35,11 @@ interface OverviewTabProps {
   settings: PublicSettings | null;
   globalSettings: GlobalSettings | null;
   activities: ActivityRecord[];
+  todoList: TodoListState;
   onRevealDeviceToken: () => Promise<void>;
   onRevealClientToken: () => Promise<void>;
   onSwitchMode: (mode: ExecutionMode) => Promise<void>;
+  onClearTodoList: () => Promise<void>;
   onNavigate: (tab: "diffs" | "commands" | "workspaces" | "settings") => void;
 }
 
@@ -41,14 +49,21 @@ export function OverviewTab({
   settings,
   globalSettings,
   activities,
+  todoList,
   onRevealDeviceToken,
   onRevealClientToken,
   onSwitchMode,
+  onClearTodoList,
   onNavigate
 }: OverviewTabProps) {
   const { lang, t } = useI18n();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
+  const [clearingTodo, setClearingTodo] = useState(false);
+
+  const todoTotal = todoList.items.length;
+  const todoCompleted = todoList.items.filter((i) => i.status === "completed").length;
+  const todoPct = todoTotal > 0 ? Math.round((todoCompleted / todoTotal) * 100) : 0;
 
   const origin =
     typeof window !== "undefined" ? window.location.origin : "https://your-worker.workers.dev";
@@ -298,9 +313,121 @@ export function OverviewTab({
               </div>
             </button>
           </div>
-          <div className="text-[12px] text-[var(--text-muted)]">{t.telemetryFooter}</div>
         </div>
       </div>
+
+      {/* Active Task Todo Progress (only shown during multi-step tasks) */}
+      {todoTotal > 0 && (
+        <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <ListTodo className="w-4 h-4 text-sky-500 shrink-0" />
+              <h2 className="text-[14px] font-semibold text-[var(--text-heading)] truncate">
+                {todoList.title || t.taskProgressTitle}
+              </h2>
+              <span className="text-[11px] font-mono px-2 py-0.5 rounded-full border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] shrink-0">
+                {todoCompleted}/{todoTotal}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={clearingTodo}
+              onClick={async () => {
+                setClearingTodo(true);
+                try {
+                  await onClearTodoList();
+                } finally {
+                  setClearingTodo(false);
+                }
+              }}
+              className="h-7 px-2.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[11px] text-[var(--text-muted)] hover:text-red-500 hover:border-red-500/40 disabled:opacity-45 inline-flex items-center gap-1 cursor-pointer transition-colors"
+            >
+              <Trash2 className="w-3 h-3" />
+              {t.clearTodoList}
+            </button>
+          </div>
+
+          <div className="h-1.5 w-full rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] overflow-hidden">
+            <div
+              className="h-full bg-emerald-500 transition-all duration-300"
+              style={{ width: `${todoPct}%` }}
+            />
+          </div>
+
+          <div className="space-y-1.5 max-h-[240px] overflow-y-auto pr-1">
+            {todoList.items.map((item, idx) => {
+              const isDone = item.status === "completed";
+              const isActive = item.status === "in_progress";
+              const isBlocked = item.status === "blocked";
+              const statusLabel = isDone
+                ? t.todoStatusCompleted
+                : isActive
+                  ? t.todoStatusInProgress
+                  : isBlocked
+                    ? t.todoStatusBlocked
+                    : t.todoStatusPending;
+              return (
+                <div
+                  key={`${item.id}-${idx}`}
+                  className={`rounded-md border px-3 py-2 flex items-center justify-between gap-3 ${
+                    isActive
+                      ? "border-sky-500/35 bg-sky-500/8"
+                      : isBlocked
+                        ? "border-amber-500/35 bg-amber-500/8"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    {isDone ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-500 mt-0.5 shrink-0" />
+                    ) : isActive ? (
+                      <span className="w-4 h-4 flex items-center justify-center mt-0.5 shrink-0">
+                        <span className="w-2.5 h-2.5 rounded-full bg-sky-500 animate-pulse" />
+                      </span>
+                    ) : isBlocked ? (
+                      <AlertCircle className="w-4 h-4 text-amber-500 mt-0.5 shrink-0" />
+                    ) : (
+                      <Circle className="w-4 h-4 text-[var(--text-faint)] mt-0.5 shrink-0" />
+                    )}
+                    <div className="min-w-0">
+                      <div
+                        className={`text-[12px] font-medium ${
+                          isDone
+                            ? "line-through text-[var(--text-muted)]"
+                            : "text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <span className="font-mono text-[11px] text-[var(--text-faint)] mr-1.5">
+                          #{item.id}
+                        </span>
+                        {item.title}
+                      </div>
+                      {item.note && (
+                        <div className="text-[11px] text-[var(--text-muted)] truncate">
+                          {item.note}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <span
+                    className={`text-[10px] font-mono px-2 py-0.5 rounded-full shrink-0 border ${
+                      isDone
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                        : isActive
+                          ? "border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-400"
+                          : isBlocked
+                            ? "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                            : "border-[var(--border-default)] text-[var(--text-faint)]"
+                    }`}
+                  >
+                    {statusLabel}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Dedicated Device MCP Endpoint + Live Activity Feed */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
