@@ -421,8 +421,8 @@ export function OverviewTab({
           </pre>
         </div>
 
-        <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 flex flex-col">
-          <div className="flex items-center justify-between mb-3">
+        <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 flex flex-col min-h-0">
+          <div className="flex items-center justify-between mb-3 shrink-0">
             <div className="flex items-center gap-2">
               <Activity className="w-4 h-4 text-[var(--text-muted)]" />
               <h2 className="text-[14px] font-semibold text-[var(--text-heading)]">
@@ -437,38 +437,40 @@ export function OverviewTab({
               {t.noActivityYet}
             </div>
           ) : (
-            <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
-              {activities.slice(0, 20).map((item) => {
-                const dotColor =
-                  item.status === "success"
-                    ? "bg-emerald-500"
-                    : item.status === "warning"
-                      ? "bg-amber-500"
-                      : item.status === "error"
-                        ? "bg-red-500"
-                        : "bg-sky-500";
-                return (
-                  <div
-                    key={item.id}
-                    className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 flex items-start justify-between gap-3"
-                  >
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      <span className={`w-1.5 h-1.5 rounded-full mt-1.5 shrink-0 ${dotColor}`} />
-                      <div className="min-w-0">
-                        <div className="text-[12px] font-medium text-[var(--text-primary)] truncate">
-                          {item.title}
-                        </div>
-                        <div className="text-[11px] font-mono text-[var(--text-muted)] truncate">
-                          {item.detail}
+            <div className="relative flex-1 min-h-0">
+              <div className="space-y-2 max-h-[340px] lg:max-h-none lg:absolute lg:inset-0 overflow-y-auto pr-1">
+                {activities.slice(0, 20).map((item) => {
+                  const dotColor =
+                    item.status === "success"
+                      ? "bg-emerald-500"
+                      : item.status === "warning"
+                        ? "bg-amber-500"
+                        : item.status === "error"
+                          ? "bg-red-500"
+                          : "bg-sky-500";
+                  return (
+                    <div
+                      key={item.id}
+                      className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 flex items-start justify-between gap-3"
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <span className={`w-1.5 h-1.5 rounded-full mt-1.5 shrink-0 ${dotColor}`} />
+                        <div className="min-w-0">
+                          <div className="text-[12px] font-medium text-[var(--text-primary)] truncate">
+                            {item.title}
+                          </div>
+                          <div className="text-[11px] font-mono text-[var(--text-muted)] truncate">
+                            {item.detail}
+                          </div>
                         </div>
                       </div>
+                      <span className="text-[11px] text-[var(--text-faint)] shrink-0">
+                        {formatRelativeTime(item.createdAt, lang)}
+                      </span>
                     </div>
-                    <span className="text-[11px] text-[var(--text-faint)] shrink-0">
-                      {formatRelativeTime(item.createdAt, lang)}
-                    </span>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>
