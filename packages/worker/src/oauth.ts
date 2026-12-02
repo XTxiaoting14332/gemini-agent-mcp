@@ -197,6 +197,7 @@ function renderConsentPage(params: {
   devices: Array<{ deviceId: string; name: string; online: boolean }>;
   selectedDeviceId: string;
   hasAdminSession: boolean;
+  isZh: boolean;
   error?: string;
 }): string {
   let redirectHost = params.redirectUri;
@@ -206,6 +207,7 @@ function renderConsentPage(params: {
     // keep raw
   }
 
+  const zh = params.isZh;
   const deviceOptions =
     params.devices.length > 0
       ? params.devices
@@ -214,7 +216,7 @@ function renderConsentPage(params: {
               `<option value="${escapeHtml(d.deviceId)}" ${
                 d.deviceId === params.selectedDeviceId ? "selected" : ""
               }>${escapeHtml(d.name)} (${escapeHtml(d.deviceId)}) — ${
-                d.online ? "Online" : "Offline"
+                d.online ? (zh ? "在线" : "Online") : zh ? "离线" : "Offline"
               }</option>`
           )
           .join("")
@@ -223,19 +225,53 @@ function renderConsentPage(params: {
         )}</option>`;
 
   return `<!doctype html>
-<html lang="en">
+<html lang="${zh ? "zh-CN" : "en"}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Authorize MCP Access · Gemini MCP Gateway</title>
+  <title>${zh ? "授权 MCP 访问" : "Authorize MCP Access"} · Gemini MCP Gateway</title>
   <style>
+    :root {
+      --bg: #000;
+      --card: #0a0a0a;
+      --border: #262626;
+      --border-subtle: #1f1f1f;
+      --fg: #ededed;
+      --fg-muted: #888;
+      --fg-label: #a1a1aa;
+      --input-bg: #000;
+      --btn-bg: #fff;
+      --btn-fg: #000;
+      --btn-hover: #e5e5e5;
+      --err-bg: rgba(239, 68, 68, 0.12);
+      --err-border: rgba(239, 68, 68, 0.35);
+      --err-fg: #fca5a5;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #fff;
+        --card: #fafafa;
+        --border: #e5e5e5;
+        --border-subtle: #ededed;
+        --fg: #171717;
+        --fg-muted: #71717a;
+        --fg-label: #52525b;
+        --input-bg: #fff;
+        --btn-bg: #171717;
+        --btn-fg: #fff;
+        --btn-hover: #27272a;
+        --err-bg: rgba(239, 68, 68, 0.08);
+        --err-border: rgba(239, 68, 68, 0.35);
+        --err-fg: #b91c1c;
+      }
+    }
     * { box-sizing: border-box; }
     body {
       margin: 0;
       min-height: 100vh;
-      background: #000;
-      color: #ededed;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -244,41 +280,41 @@ function renderConsentPage(params: {
     .card {
       width: 100%;
       max-width: 420px;
-      background: #0a0a0a;
-      border: 1px solid #262626;
+      background: var(--card);
+      border: 1px solid var(--border);
       border-radius: 12px;
       padding: 24px;
     }
-    .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; font-weight: 600; font-size: 15px; }
+    .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; font-weight: 600; font-size: 15px; color: var(--fg); }
     h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
-    p { margin: 0 0 18px; font-size: 13px; color: #888; line-height: 1.5; }
-    label { display: block; font-size: 12px; color: #a1a1aa; margin-bottom: 6px; font-weight: 500; }
+    p { margin: 0 0 18px; font-size: 13px; color: var(--fg-muted); line-height: 1.5; }
+    label { display: block; font-size: 12px; color: var(--fg-label); margin-bottom: 6px; font-weight: 500; }
     select, input[type="password"] {
       width: 100%;
       height: 40px;
       padding: 0 12px;
       border-radius: 6px;
-      border: 1px solid #262626;
-      background: #000;
-      color: #fff;
+      border: 1px solid var(--border);
+      background: var(--input-bg);
+      color: var(--fg);
       font-size: 13px;
       margin-bottom: 16px;
     }
-    select:focus, input:focus { outline: none; border-color: #fff; }
+    select:focus, input:focus { outline: none; border-color: var(--fg); }
     .meta {
-      background: #000;
-      border: 1px solid #1f1f1f;
+      background: var(--input-bg);
+      border: 1px solid var(--border-subtle);
       border-radius: 6px;
       padding: 10px 12px;
       font-size: 12px;
-      color: #a1a1aa;
+      color: var(--fg-label);
       margin-bottom: 16px;
       word-break: break-all;
     }
     .error {
-      background: rgba(239, 68, 68, 0.12);
-      border: 1px solid rgba(239, 68, 68, 0.35);
-      color: #fca5a5;
+      background: var(--err-bg);
+      border: 1px solid var(--err-border);
+      color: var(--err-fg);
       border-radius: 6px;
       padding: 10px 12px;
       font-size: 12px;
@@ -293,27 +329,31 @@ function renderConsentPage(params: {
       font-weight: 500;
       cursor: pointer;
     }
-    .deny { background: #000; color: #a1a1aa; border: 1px solid #262626; }
-    .allow { background: #fff; color: #000; border: none; }
-    .allow:hover { background: #e5e5e5; }
+    .deny { background: var(--input-bg); color: var(--fg-label); border: 1px solid var(--border); }
+    .allow { background: var(--btn-bg); color: var(--btn-fg); border: none; }
+    .allow:hover { background: var(--btn-hover); }
   </style>
 </head>
 <body>
   <div class="card">
     <div class="brand">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-        <path d="M8.5 4.5H6C4.89543 4.5 4 5.39543 4 6.5V17.5C4 18.6046 4.89543 19.5 6 19.5H8.5" stroke="#fff" stroke-width="1.9" stroke-linecap="round"/>
-        <path d="M15.5 4.5H18C19.1046 4.5 20 5.39543 20 6.5V17.5C20 18.6046 19.1046 19.5 18 19.5H15.5" stroke="#fff" stroke-width="1.9" stroke-linecap="round"/>
-        <path d="M12 6.5C12.5 9.4 14.6 11.5 17.5 12C14.6 12.5 12.5 14.6 12 17.5C11.5 14.6 9.4 12.5 6.5 12C9.4 11.5 11.5 9.4 12 6.5Z" fill="#fff"/>
+        <path d="M8.5 4.5H6C4.89543 4.5 4 5.39543 4 6.5V17.5C4 18.6046 4.89543 19.5 6 19.5H8.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+        <path d="M15.5 4.5H18C19.1046 4.5 20 5.39543 20 6.5V17.5C20 18.6046 19.1046 19.5 18 19.5H15.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+        <path d="M12 6.5C12.5 9.4 14.6 11.5 17.5 12C14.6 12.5 12.5 14.6 12 17.5C11.5 14.6 9.4 12.5 6.5 12C9.4 11.5 11.5 9.4 12 6.5Z" fill="currentColor"/>
       </svg>
-      <span>Gemini MCP Gateway</span>
+      <span>${zh ? "Gemini MCP 网关" : "Gemini MCP Gateway"}</span>
     </div>
-    <h1>Authorize MCP Connection</h1>
-    <p>An application at <strong>${escapeHtml(redirectHost)}</strong> is requesting MCP tool access to your local device.</p>
+    <h1>${zh ? "授权 MCP 连接" : "Authorize MCP Connection"}</h1>
+    <p>${
+      zh
+        ? `来自 <strong>${escapeHtml(redirectHost)}</strong> 的应用正在请求通过 MCP 工具访问你的本地设备。`
+        : `An application at <strong>${escapeHtml(redirectHost)}</strong> is requesting MCP tool access to your local device.`
+    }</p>
 
     <div class="meta">
-      <div><strong>Client ID:</strong> ${escapeHtml(params.clientId || "(dynamic)")}</div>
-      ${params.resource ? `<div><strong>Resource:</strong> ${escapeHtml(params.resource)}</div>` : ""}
+      <div><strong>${zh ? "客户端 ID：" : "Client ID:"}</strong> ${escapeHtml(params.clientId || (zh ? "(动态注册)" : "(dynamic)"))}</div>
+      ${params.resource ? `<div><strong>${zh ? "目标资源：" : "Resource:"}</strong> ${escapeHtml(params.resource)}</div>` : ""}
     </div>
 
     ${params.error ? `<div class="error">${escapeHtml(params.error)}</div>` : ""}
@@ -326,19 +366,19 @@ function renderConsentPage(params: {
       <input type="hidden" name="code_challenge_method" value="${escapeHtml(params.codeChallengeMethod)}" />
       <input type="hidden" name="resource" value="${escapeHtml(params.resource)}" />
 
-      <label for="device_id">Target Device</label>
+      <label for="device_id">${zh ? "授权目标设备" : "Target Device"}</label>
       <select id="device_id" name="device_id">${deviceOptions}</select>
 
       ${
         params.hasAdminSession
-          ? `<div class="meta">Authenticated via active WebUI admin session.</div>`
-          : `<label for="password">Device Password or Admin Password</label>
-             <input id="password" name="password" type="password" required autofocus placeholder="Enter gatewayToken or admin password" />`
+          ? `<div class="meta">${zh ? "已通过当前 WebUI 管理员会话自动验证。" : "Authenticated via active WebUI admin session."}</div>`
+          : `<label for="password">${zh ? "设备密码或管理员密码" : "Device Password or Admin Password"}</label>
+             <input id="password" name="password" type="password" required autofocus placeholder="${zh ? "输入设备 gatewayToken 或管理员密码" : "Enter gatewayToken or admin password"}" />`
       }
 
       <div class="actions">
-        <button type="submit" name="decision" value="deny" class="deny">Cancel</button>
-        <button type="submit" name="decision" value="allow" class="allow">Authorize</button>
+        <button type="submit" name="decision" value="deny" class="deny">${zh ? "取消" : "Cancel"}</button>
+        <button type="submit" name="decision" value="allow" class="allow">${zh ? "同意授权" : "Authorize"}</button>
       </div>
     </form>
   </div>
@@ -425,6 +465,7 @@ export async function handleOAuthAndMetadata(
   }
 
   if (path === "/oauth/authorize") {
+    const isZh = (request.headers.get("Accept-Language") ?? "").toLowerCase().includes("zh");
     const cookies = parseCookies(request.headers.get("Cookie"));
     const sessionSecret = resolveSessionSecret(env.SESSION_SECRET, env.ADMIN_PASSWORD);
     const pwVersion = await registry.getPasswordVersion();
@@ -465,7 +506,8 @@ export async function handleOAuthAndMetadata(
         resource,
         devices,
         selectedDeviceId,
-        hasAdminSession
+        hasAdminSession,
+        isZh
       });
       return new Response(html, {
         status: 200,
@@ -521,7 +563,10 @@ export async function handleOAuthAndMetadata(
           devices,
           selectedDeviceId: deviceId,
           hasAdminSession: false,
-          error: "Invalid device password or admin password."
+          isZh,
+          error: isZh
+            ? "设备密码或管理员密码错误。"
+            : "Invalid device password or admin password."
         });
         return new Response(html, {
           status: 401,

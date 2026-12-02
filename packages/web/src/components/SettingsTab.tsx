@@ -18,6 +18,7 @@ import type {
   PublicSettings
 } from "@gemini-mcp/shared";
 import { api } from "../api.js";
+import { useI18n } from "../i18n.js";
 
 interface SettingsTabProps {
   activeDevice: DeviceSummary | null;
@@ -34,6 +35,7 @@ export function SettingsTab({
   onSettingsUpdated,
   onGlobalSettingsUpdated
 }: SettingsTabProps) {
+  const { t } = useI18n();
   const [revealDeviceSecret, setRevealDeviceSecret] = useState(false);
   const [revealClientSecret, setRevealClientSecret] = useState(false);
 
@@ -95,7 +97,7 @@ export function SettingsTab({
     try {
       const updated = await api.updateSettings(activeDevice.deviceId, { executionMode: mode });
       onSettingsUpdated(updated);
-      setMessage(`Device execution mode switched to ${mode}`);
+      setMessage(`${t.msgModeSwitched}${mode}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to switch mode");
     } finally {
@@ -116,7 +118,7 @@ export function SettingsTab({
         commandTimeoutMs: ms
       });
       onSettingsUpdated(updated);
-      setMessage("Device gateway settings saved");
+      setMessage(t.msgSettingsSaved);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save settings");
     } finally {
@@ -137,7 +139,7 @@ export function SettingsTab({
       setRevealDeviceSecret(true);
       onSettingsUpdated(updated);
       setCustomDevicePassword("");
-      setMessage("Device MCP password updated and synced to connected client.");
+      setMessage(t.msgDevicePassUpdated);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update device password");
     } finally {
@@ -154,7 +156,7 @@ export function SettingsTab({
       const updated = await api.rotateGatewayToken(activeDevice.deviceId);
       setRevealDeviceSecret(true);
       onSettingsUpdated(updated);
-      setMessage("Device MCP password rotated and pushed to connected client.");
+      setMessage(t.msgDevicePassRotated);
     } finally {
       setRotating(null);
     }
@@ -168,7 +170,7 @@ export function SettingsTab({
       const updated = await api.rotateClientToken();
       setRevealClientSecret(true);
       onGlobalSettingsUpdated(updated);
-      setMessage("Client registration token rotated. Update new devices' config files.");
+      setMessage(t.msgClientTokenRotated);
     } finally {
       setRotating(null);
     }
@@ -179,7 +181,7 @@ export function SettingsTab({
     setMessage(null);
     setError(null);
     if (newAdminPw !== confirmAdminPw) {
-      setError("New passwords do not match.");
+      setError(t.msgPasswordMismatch);
       return;
     }
     setSaving(true);
@@ -189,7 +191,7 @@ export function SettingsTab({
       setNewAdminPw("");
       setConfirmAdminPw("");
       onGlobalSettingsUpdated(await api.getGlobalSettings(revealClientSecret));
-      setMessage("WebUI admin password updated successfully.");
+      setMessage(t.msgAdminPassUpdated);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update admin password");
     } finally {
@@ -200,12 +202,12 @@ export function SettingsTab({
   return (
     <div className="space-y-6 max-w-4xl">
       {message && (
-        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-[13px] text-emerald-300">
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-[13px] text-emerald-700 dark:text-emerald-300">
           {message}
         </div>
       )}
       {error && (
-        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-[13px] text-red-300">
+        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-[13px] text-red-700 dark:text-red-300">
           {error}
         </div>
       )}
@@ -213,17 +215,16 @@ export function SettingsTab({
       {activeDevice && settings && (
         <>
           {/* Device Command Execution Mode */}
-          <div className="rounded-lg border border-[#262626] bg-[#0a0a0a] p-5">
+          <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-[14px] font-semibold text-white">
-                Device Execution Policy · {activeDevice.name}
+              <h2 className="text-[14px] font-semibold text-[var(--text-heading)]">
+                {t.settingsDevicePolicyTitle} · {activeDevice.name}
               </h2>
-              <span className="text-[11px] font-mono text-[#737373]">{activeDevice.deviceId}</span>
+              <span className="text-[11px] font-mono text-[var(--text-muted)]">
+                {activeDevice.deviceId}
+              </span>
             </div>
-            <p className="text-[12px] text-[#888888] mt-1">
-              Control how shell commands invoked by Gemini on this device via{" "}
-              <code className="font-mono">run_command</code> are authorized.
-            </p>
+            <p className="text-[12px] text-[var(--text-muted)] mt-1">{t.settingsDevicePolicyDesc}</p>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4">
               <button
@@ -232,23 +233,23 @@ export function SettingsTab({
                 onClick={() => switchMode("auto")}
                 className={`text-left rounded-lg border p-4 transition-colors cursor-pointer ${
                   settings.executionMode === "auto"
-                    ? "border-white bg-[#141414]"
-                    : "border-[#262626] bg-black hover:border-[#404040]"
+                    ? "border-[var(--border-focus)] bg-[var(--bg-elevated)]"
+                    : "border-[var(--border-default)] bg-[var(--bg-canvas)] hover:border-[var(--border-hover)]"
                 }`}
               >
                 <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-[13px] font-medium text-white">
+                  <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-heading)]">
                     <Shield className="w-4 h-4" />
-                    Auto (Risk Gate)
+                    {t.settingsModeAutoTitle}
                   </div>
                   {settings.executionMode === "auto" && (
-                    <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-white text-black">
-                      ACTIVE
+                    <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)]">
+                      {t.activeBadge}
                     </span>
                   )}
                 </div>
-                <p className="text-[12px] text-[#888888] mt-2 leading-relaxed">
-                  Moderate/high-risk commands pause and prompt you to reply “允许” or “拒绝” in Gemini.
+                <p className="text-[12px] text-[var(--text-muted)] mt-2 leading-relaxed">
+                  {t.settingsModeAutoBody}
                 </p>
               </button>
 
@@ -258,75 +259,81 @@ export function SettingsTab({
                 onClick={() => switchMode("bypass")}
                 className={`text-left rounded-lg border p-4 transition-colors cursor-pointer ${
                   settings.executionMode === "bypass"
-                    ? "border-amber-400 bg-amber-500/5"
-                    : "border-[#262626] bg-black hover:border-[#404040]"
+                    ? "border-amber-400 bg-amber-500/10"
+                    : "border-[var(--border-default)] bg-[var(--bg-canvas)] hover:border-[var(--border-hover)]"
                 }`}
               >
                 <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-[13px] font-medium text-white">
-                    <Zap className="w-4 h-4 text-amber-400" />
-                    Bypass
+                  <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-heading)]">
+                    <Zap className="w-4 h-4 text-amber-500" />
+                    {t.settingsModeBypassTitle}
                   </div>
                   {settings.executionMode === "bypass" && (
                     <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-amber-400 text-black">
-                      ACTIVE
+                      {t.activeBadge}
                     </span>
                   )}
                 </div>
-                <p className="text-[12px] text-[#888888] mt-2 leading-relaxed">
-                  Skips confirmation prompts and executes every workspace command immediately on this device.
+                <p className="text-[12px] text-[var(--text-muted)] mt-2 leading-relaxed">
+                  {t.settingsModeBypassBody}
                 </p>
               </button>
             </div>
           </div>
 
           {/* Per-Device MCP Password (Gateway Token) */}
-          <div className="rounded-lg border border-[#262626] bg-[#0a0a0a] p-5 space-y-4">
+          <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-[14px] font-semibold text-white flex items-center gap-2">
+                <h2 className="text-[14px] font-semibold text-[var(--text-heading)] flex items-center gap-2">
                   <KeyRound className="w-4 h-4" />
-                  Device MCP Password ({activeDevice.name})
+                  {t.devicePasswordTitle} ({activeDevice.name})
                 </h2>
-                <p className="text-[12px] text-[#888888] mt-0.5">
-                  Server-issued password for <code className="font-mono">/mcp/{activeDevice.deviceId}</code>.
-                  Changes automatically sync to the connected local client config file.
+                <p className="text-[12px] text-[var(--text-muted)] mt-0.5">
+                  <code className="font-mono">/mcp/{activeDevice.deviceId}</code>
+                  {t.devicePasswordDescSuffix}
                 </p>
               </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={toggleRevealDevice}
-                  className="h-8 px-3 rounded-md border border-[#262626] bg-black text-[12px] text-[#d4d4d8] hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
+                  className="h-8 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-heading)] inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  {revealDeviceSecret ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  {revealDeviceSecret ? "Hide" : "Reveal"}
+                  {revealDeviceSecret ? (
+                    <EyeOff className="w-3.5 h-3.5" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5" />
+                  )}
+                  {revealDeviceSecret ? t.hide : t.reveal}
                 </button>
                 <button
                   type="button"
                   disabled={rotating === "gateway"}
                   onClick={handleRotateGateway}
-                  className="h-8 px-3 rounded-md border border-[#262626] bg-black text-[12px] text-[#d4d4d8] hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
+                  className="h-8 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-heading)] inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${rotating === "gateway" ? "animate-spin" : ""}`} />
-                  Rotate
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${rotating === "gateway" ? "animate-spin" : ""}`}
+                  />
+                  {t.rotateBtn}
                 </button>
               </div>
             </div>
 
-            <div className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-black px-3 py-2.5">
-              <code className="text-[12px] font-mono text-[#ededed] truncate">
+            <div className="flex items-center justify-between gap-2 rounded border border-[var(--border-default)] bg-[var(--bg-code)] px-3 py-2.5">
+              <code className="text-[12px] font-mono text-[var(--text-heading)] truncate">
                 {settings.gatewayTokenFull ?? settings.gatewayTokenPreview}
               </code>
               <button
                 type="button"
                 disabled={!settings.gatewayTokenFull}
                 onClick={() => copy("gw", gatewayToken)}
-                className="text-[#888888] hover:text-white disabled:opacity-30 cursor-pointer shrink-0"
-                title={settings.gatewayTokenFull ? "Copy password" : "Click Reveal first"}
+                className="text-[var(--text-muted)] hover:text-[var(--text-heading)] disabled:opacity-30 cursor-pointer shrink-0"
+                title={settings.gatewayTokenFull ? t.copy : t.reveal}
               >
                 {copiedKey === "gw" ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <Check className="w-3.5 h-3.5 text-emerald-500" />
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
@@ -342,15 +349,15 @@ export function SettingsTab({
                 minLength={6}
                 value={customDevicePassword}
                 onChange={(e) => setCustomDevicePassword(e.target.value)}
-                placeholder="Set custom device MCP password (min 6 chars)"
-                className="flex-1 h-10 sm:h-9 px-3 rounded-md border border-[#262626] bg-black text-[13px] font-mono text-white placeholder-[#525252] focus:outline-none focus:border-white"
+                placeholder={t.customDevicePassPlaceholder}
+                className="flex-1 h-10 sm:h-9 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] font-mono text-[var(--text-heading)] placeholder-[var(--text-faint)] focus:outline-none focus:border-[var(--border-focus)]"
               />
               <button
                 type="submit"
                 disabled={saving || customDevicePassword.trim().length < 6}
-                className="h-10 sm:h-9 px-4 rounded-md border border-[#262626] bg-[#141414] text-white text-[13px] font-medium hover:bg-[#1f1f1f] disabled:opacity-40 cursor-pointer"
+                className="h-10 sm:h-9 px-4 rounded-md border border-[var(--border-default)] bg-[var(--bg-elevated)] text-[var(--text-heading)] text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer"
               >
-                Set Device Password
+                {t.setDevicePassBtn}
               </button>
             </form>
           </div>
@@ -358,28 +365,27 @@ export function SettingsTab({
           {/* Device Gateway Header & Timeout */}
           <form
             onSubmit={handleSaveDevicePolicy}
-            className="rounded-lg border border-[#262626] bg-[#0a0a0a] p-5 space-y-4"
+            className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 space-y-4"
           >
-            <h2 className="text-[14px] font-semibold text-white">Device Header & Limits</h2>
+            <h2 className="text-[14px] font-semibold text-[var(--text-heading)]">
+              {t.deviceHeaderLimitsTitle}
+            </h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-[12px] font-medium text-[#a1a1aa] mb-1.5">
-                  Custom Gateway Header Name
+                <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1.5">
+                  {t.customHeaderLabel}
                 </label>
                 <input
                   type="text"
                   value={headerName}
                   onChange={(e) => setHeaderName(e.target.value)}
-                  className="w-full h-10 sm:h-9 px-3 rounded-md border border-[#262626] bg-black text-[13px] font-mono text-white focus:outline-none focus:border-white"
+                  className="w-full h-10 sm:h-9 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] font-mono text-[var(--text-heading)] focus:outline-none focus:border-[var(--border-focus)]"
                 />
-                <p className="text-[11px] text-[#666666] mt-1">
-                  Accepted alongside <code className="font-mono">Authorization: Bearer</code> and{" "}
-                  <code className="font-mono">X-API-Key</code>.
-                </p>
+                <p className="text-[11px] text-[var(--text-faint)] mt-1">{t.customHeaderHint}</p>
               </div>
               <div>
-                <label className="block text-[12px] font-medium text-[#a1a1aa] mb-1.5">
-                  Command Timeout (seconds)
+                <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1.5">
+                  {t.commandTimeoutLabel}
                 </label>
                 <input
                   type="number"
@@ -387,18 +393,18 @@ export function SettingsTab({
                   max={300}
                   value={timeoutSec}
                   onChange={(e) => setTimeoutSec(e.target.value)}
-                  className="w-full h-10 sm:h-9 px-3 rounded-md border border-[#262626] bg-black text-[13px] font-mono text-white focus:outline-none focus:border-white"
+                  className="w-full h-10 sm:h-9 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] font-mono text-[var(--text-heading)] focus:outline-none focus:border-[var(--border-focus)]"
                 />
-                <p className="text-[11px] text-[#666666] mt-1">Allowed range: 5s – 300s.</p>
+                <p className="text-[11px] text-[var(--text-faint)] mt-1">{t.commandTimeoutHint}</p>
               </div>
             </div>
             <div className="flex justify-end">
               <button
                 type="submit"
                 disabled={saving}
-                className="w-full sm:w-auto h-10 sm:h-9 px-4 rounded-md bg-white text-black text-[13px] font-medium hover:bg-[#e5e5e5] disabled:opacity-40 cursor-pointer"
+                className="w-full sm:w-auto h-10 sm:h-9 px-4 rounded-md bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] text-[13px] font-medium hover:bg-[var(--btn-primary-hover)] disabled:opacity-40 cursor-pointer"
               >
-                {saving ? "Saving..." : "Save Device Config"}
+                {saving ? t.savingBtn : t.saveDeviceConfigBtn}
               </button>
             </div>
           </form>
@@ -407,50 +413,56 @@ export function SettingsTab({
 
       {/* Global Client Registration Token */}
       {globalSettings && (
-        <div className="rounded-lg border border-[#262626] bg-[#0a0a0a] p-5 space-y-4">
+        <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-[14px] font-semibold text-white flex items-center gap-2">
+              <h2 className="text-[14px] font-semibold text-[var(--text-heading)] flex items-center gap-2">
                 <Terminal className="w-4 h-4" />
-                Global Client Registration Token
+                {t.globalClientTokenTitle}
               </h2>
-              <p className="text-[12px] text-[#888888] mt-0.5">
-                Used by local client daemons to connect & register new devices to this gateway.
+              <p className="text-[12px] text-[var(--text-muted)] mt-0.5">
+                {t.globalClientTokenDesc}
               </p>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={toggleRevealClient}
-                className="h-8 px-3 rounded-md border border-[#262626] bg-black text-[12px] text-[#d4d4d8] hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
+                className="h-8 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-heading)] inline-flex items-center gap-1.5 cursor-pointer"
               >
-                {revealClientSecret ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                {revealClientSecret ? "Hide" : "Reveal"}
+                {revealClientSecret ? (
+                  <EyeOff className="w-3.5 h-3.5" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5" />
+                )}
+                {revealClientSecret ? t.hide : t.reveal}
               </button>
               <button
                 type="button"
                 disabled={rotating === "client"}
                 onClick={handleRotateClientToken}
-                className="h-8 px-3 rounded-md border border-[#262626] bg-black text-[12px] text-[#d4d4d8] hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
+                className="h-8 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-heading)] inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${rotating === "client" ? "animate-spin" : ""}`} />
-                Rotate
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${rotating === "client" ? "animate-spin" : ""}`}
+                />
+                {t.rotateBtn}
               </button>
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-2 rounded border border-[#262626] bg-black px-3 py-2.5">
-            <code className="text-[12px] font-mono text-[#ededed] truncate">
+          <div className="flex items-center justify-between gap-2 rounded border border-[var(--border-default)] bg-[var(--bg-code)] px-3 py-2.5">
+            <code className="text-[12px] font-mono text-[var(--text-heading)] truncate">
               {globalSettings.clientTokenFull ?? globalSettings.clientTokenPreview}
             </code>
             <button
               type="button"
               disabled={!globalSettings.clientTokenFull}
               onClick={() => copy("cli", clientToken)}
-              className="text-[#888888] hover:text-white disabled:opacity-30 cursor-pointer shrink-0"
+              className="text-[var(--text-muted)] hover:text-[var(--text-heading)] disabled:opacity-30 cursor-pointer shrink-0"
             >
               {copiedKey === "cli" ? (
-                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                <Check className="w-3.5 h-3.5 text-emerald-500" />
               ) : (
                 <Copy className="w-3.5 h-3.5" />
               )}
@@ -458,22 +470,22 @@ export function SettingsTab({
           </div>
 
           <div>
-            <div className="flex items-center justify-between text-[11px] text-[#737373] mb-1.5">
-              <span>Connect a new device (auto-writes ~/.gemini-mcp/config.json):</span>
+            <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] mb-1.5">
+              <span>{t.connectNewDeviceHint}</span>
               <button
                 type="button"
                 onClick={() => copy("cmd", clientCliCmd)}
-                className="text-[#a1a1aa] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                className="text-[var(--text-secondary)] hover:text-[var(--text-heading)] inline-flex items-center gap-1 cursor-pointer"
               >
                 {copiedKey === "cmd" ? (
-                  <Check className="w-3 h-3 text-emerald-400" />
+                  <Check className="w-3 h-3 text-emerald-500" />
                 ) : (
                   <Copy className="w-3 h-3" />
                 )}
-                Copy Command
+                {t.copyCommandBtn}
               </button>
             </div>
-            <pre className="rounded border border-[#262626] bg-black px-3 py-2.5 text-[12px] font-mono text-[#a1a1aa] overflow-x-auto">
+            <pre className="rounded border border-[var(--border-default)] bg-[var(--bg-code)] px-3 py-2.5 text-[12px] font-mono text-[var(--text-secondary)] overflow-x-auto">
               {clientCliCmd}
             </pre>
           </div>
@@ -483,16 +495,14 @@ export function SettingsTab({
       {/* Global WebUI Admin Password */}
       <form
         onSubmit={handleChangeAdminPassword}
-        className="rounded-lg border border-[#262626] bg-[#0a0a0a] p-5 space-y-4"
+        className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 space-y-4"
       >
         <div>
-          <h2 className="text-[14px] font-semibold text-white flex items-center gap-2">
+          <h2 className="text-[14px] font-semibold text-[var(--text-heading)] flex items-center gap-2">
             <Lock className="w-4 h-4" />
-            WebUI Admin Password
+            {t.adminPasswordTitle}
           </h2>
-          <p className="text-[12px] text-[#888888] mt-0.5">
-            Change the administrator login password for this WebUI. Changing it revokes older browser sessions.
-          </p>
+          <p className="text-[12px] text-[var(--text-muted)] mt-0.5">{t.adminPasswordDesc}</p>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -501,8 +511,8 @@ export function SettingsTab({
             required
             value={currentAdminPw}
             onChange={(e) => setCurrentAdminPw(e.target.value)}
-            placeholder="Current password"
-            className="h-10 sm:h-9 px-3 rounded-md border border-[#262626] bg-black text-[13px] text-white placeholder-[#525252] focus:outline-none focus:border-white"
+            placeholder={t.currentPasswordPlaceholder}
+            className="h-10 sm:h-9 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-heading)] placeholder-[var(--text-faint)] focus:outline-none focus:border-[var(--border-focus)]"
           />
           <input
             type="password"
@@ -510,8 +520,8 @@ export function SettingsTab({
             minLength={6}
             value={newAdminPw}
             onChange={(e) => setNewAdminPw(e.target.value)}
-            placeholder="New password (min 6 chars)"
-            className="h-10 sm:h-9 px-3 rounded-md border border-[#262626] bg-black text-[13px] text-white placeholder-[#525252] focus:outline-none focus:border-white"
+            placeholder={t.newPasswordPlaceholder}
+            className="h-10 sm:h-9 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-heading)] placeholder-[var(--text-faint)] focus:outline-none focus:border-[var(--border-focus)]"
           />
           <input
             type="password"
@@ -519,8 +529,8 @@ export function SettingsTab({
             minLength={6}
             value={confirmAdminPw}
             onChange={(e) => setConfirmAdminPw(e.target.value)}
-            placeholder="Confirm new password"
-            className="h-10 sm:h-9 px-3 rounded-md border border-[#262626] bg-black text-[13px] text-white placeholder-[#525252] focus:outline-none focus:border-white"
+            placeholder={t.confirmPasswordPlaceholder}
+            className="h-10 sm:h-9 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-heading)] placeholder-[var(--text-faint)] focus:outline-none focus:border-[var(--border-focus)]"
           />
         </div>
 
@@ -528,9 +538,9 @@ export function SettingsTab({
           <button
             type="submit"
             disabled={saving || !currentAdminPw || !newAdminPw || !confirmAdminPw}
-            className="w-full sm:w-auto h-10 sm:h-9 px-4 rounded-md bg-white text-black text-[13px] font-medium hover:bg-[#e5e5e5] disabled:opacity-40 cursor-pointer"
+            className="w-full sm:w-auto h-10 sm:h-9 px-4 rounded-md bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] text-[13px] font-medium hover:bg-[var(--btn-primary-hover)] disabled:opacity-40 cursor-pointer"
           >
-            Update Admin Password
+            {t.updateAdminPasswordBtn}
           </button>
         </div>
       </form>

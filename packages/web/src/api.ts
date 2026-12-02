@@ -148,8 +148,17 @@ export const api = {
     requestJson<{ activities: ActivityRecord[] }>(`${devBase(deviceId)}/activities?limit=${limit}`)
 };
 
-export function formatRelativeTime(ts: number): string {
+export function formatRelativeTime(ts: number, lang: "zh" | "en" = "en"): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (lang === "zh") {
+    if (diffSec < 10) return "刚刚";
+    if (diffSec < 60) return `${diffSec}秒前`;
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}分钟前`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr}小时前`;
+    return new Date(ts).toLocaleString("zh-CN");
+  }
   if (diffSec < 10) return "just now";
   if (diffSec < 60) return `${diffSec}s ago`;
   const diffMin = Math.floor(diffSec / 60);
