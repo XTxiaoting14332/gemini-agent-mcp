@@ -1,6 +1,8 @@
 import { createTwoFilesPatch } from "diff";
 import type { DiffRecord, Workspace } from "@gemini-mcp/shared";
 
+const MAX_SNAPSHOT_BYTES = 256 * 1024;
+
 export function buildDiffPayload(params: {
   filePath: string;
   oldContent: string;
@@ -8,7 +10,7 @@ export function buildDiffPayload(params: {
   operation: DiffRecord["operation"];
   workspace: Workspace | null;
   summary: string;
-}): Omit<DiffRecord, "id" | "createdAt"> {
+}): NonNullable<import("@gemini-mcp/shared").ToolResponsePayload["diff"]> {
   const patch = createTwoFilesPatch(
     `a/${params.filePath}`,
     `b/${params.filePath}`,
@@ -29,6 +31,12 @@ export function buildDiffPayload(params: {
     }
   }
 
+  const existedBefore = params.operation !== "create";
+  const beforeContent =
+    existedBefore && Buffer.byteLength(params.oldContent, "utf8") <= MAX_SNAPSHOT_BYTES
+      ? params.oldContent
+      : undefined;
+
   return {
     workspaceId: params.workspace?.id ?? null,
     workspaceName: params.workspace?.name ?? null,
@@ -37,6 +45,8 @@ export function buildDiffPayload(params: {
     diffText: patch,
     additions,
     deletions,
-    summary: params.summary
+    summary: params.summary,
+    existedBefore,
+    ...(beforeContent !== undefined ? { beforeContent } : {})
   };
 }

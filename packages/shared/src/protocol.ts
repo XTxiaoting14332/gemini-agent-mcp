@@ -34,6 +34,8 @@ export interface DiffRecord {
   deletions: number;
   summary: string;
   createdAt: number;
+  canRevert?: boolean;
+  revertedAt?: number | null;
 }
 
 export interface CommandRecord {
@@ -154,7 +156,10 @@ export interface ToolResponsePayload {
   ok: boolean;
   result?: unknown;
   error?: string;
-  diff?: Omit<DiffRecord, "id" | "createdAt">;
+  diff?: Omit<DiffRecord, "id" | "createdAt" | "canRevert" | "revertedAt"> & {
+    beforeContent?: string | null;
+    existedBefore?: boolean;
+  };
   commandResult?: {
     exitCode: number;
     stdout: string;
@@ -172,6 +177,7 @@ export interface UiEvent {
     | "snapshot"
     | "status_changed"
     | "diff_created"
+    | "diffs_updated"
     | "command_updated"
     | "workspace_updated"
     | "settings_updated"

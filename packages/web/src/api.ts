@@ -135,6 +135,12 @@ export const api = {
   listDiffs: (deviceId: string, limit = 100) =>
     requestJson<{ diffs: DiffRecord[] }>(`${devBase(deviceId)}/diffs?limit=${limit}`),
 
+  revertDiff: (deviceId: string, diffId: string) =>
+    requestJson<{ ok: boolean; revertedDiffId: string; diffs: DiffRecord[] }>(
+      `${devBase(deviceId)}/diffs/${encodeURIComponent(diffId)}/revert`,
+      { method: "POST" }
+    ),
+
   listCommands: (deviceId: string, limit = 100) =>
     requestJson<{ commands: CommandRecord[] }>(`${devBase(deviceId)}/commands?limit=${limit}`),
 

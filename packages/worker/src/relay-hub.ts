@@ -48,6 +48,13 @@ interface DiffRow extends Record<string, SqlStorageValue> {
   deletions: number;
   summary: string;
   created_at: number;
+  can_revert: number;
+  reverted_at: number | null;
+}
+
+interface DiffSnapshotRow extends DiffRow {
+  before_content: string | null;
+  existed_before: number;
 }
 
 interface CommandRow extends Record<string, SqlStorageValue> {
@@ -85,6 +92,9 @@ interface PendingCall {
 }
 
 const MAX_OUTPUT_CHARS = 32_000;
+const MAX_SNAPSHOT_BYTES = 256 * 1024;
+const MAX_SNAPSHOTS_PER_FILE = 5;
+const MAX_SNAPSHOTS_PER_DEVICE = 30;
 
 function truncateOutput(text: string): string {
   if (text.length <= MAX_OUTPUT_CHARS) {
@@ -118,7 +128,9 @@ function mapDiffRow(row: DiffRow): DiffRecord {
     additions: row.additions,
     deletions: row.deletions,
     summary: row.summary,
-    createdAt: row.created_at
+    createdAt: row.created_at,
+    canRevert: row.can_revert === 1,
+    revertedAt: row.reverted_at ?? null
   };
 }
 
@@ -195,7 +207,11 @@ export class RelayHub extends DurableObject<Env> {
         additions INTEGER NOT NULL DEFAULT 0,
         deletions INTEGER NOT NULL DEFAULT 0,
         summary TEXT NOT NULL DEFAULT '',
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        before_content TEXT,
+        existed_before INTEGER NOT NULL DEFAULT 1,
+        can_revert INTEGER NOT NULL DEFAULT 0,
+        reverted_at INTEGER
       );
 
       CREATE TABLE IF NOT EXISTS commands (
@@ -230,6 +246,23 @@ export class RelayHub extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS idx_commands_created ON commands(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_activities_created ON activities(created_at DESC);
     `);
+
+    const diffMigrations = [
+      "ALTER TABLE diffs ADD COLUMN before_content TEXT",
+      "ALTER TABLE diffs ADD COLUMN existed_before INTEGER NOT NULL DEFAULT 1",
+      "ALTER TABLE diffs ADD COLUMN can_revert INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE diffs ADD COLUMN reverted_at INTEGER"
+    ];
+    for (const stmt of diffMigrations) {
+      try {
+        this.ctx.storage.sql.exec(stmt);
+      } catch {
+        // column already exists on migrated Durable Objects
+      }
+    }
+    this.ctx.storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_diffs_file_created ON diffs(file_path, created_at DESC)"
+    );
   }
 
   private getSetting(key: string): string | null {
@@ -577,12 +610,14 @@ export class RelayHub extends DurableObject<Env> {
       const clamped = Math.max(5000, Math.min(300000, Math.round(patch.commandTimeoutMs)));
       this.setSetting("commandTimeoutMs", String(clamped));
     }
+    let tokenChanged = false;
     if (typeof patch.gatewayToken === "string" && patch.gatewayToken.trim().length > 0) {
       const nextToken = patch.gatewayToken.trim();
       if (nextToken.length < 6) {
         throw new Error("Device password / Gateway token must be at least 6 characters");
       }
       this.setSetting("gatewayToken", nextToken);
+      tokenChanged = true;
       this.addActivity("settings", "Device password updated", "Updated device MCP Gateway password", "warning");
       const activeWs = this.getActiveClientSocket();
       const activeInfo = this.getActiveClientInfo();
@@ -591,7 +626,7 @@ export class RelayHub extends DurableObject<Env> {
       }
     }
 
-    const updated = await this.getSettings(true);
+    const updated = await this.getSettings(tokenChanged);
     this.broadcastUi({ type: "settings_updated", payload: await this.getSettings(false) });
     this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
     return updated;
@@ -767,9 +802,45 @@ export class RelayHub extends DurableObject<Env> {
   async listDiffs(limit = 100): Promise<DiffRecord[]> {
     const safeLimit = Math.max(1, Math.min(500, limit));
     const rows = this.ctx.storage.sql
-      .exec<DiffRow>("SELECT * FROM diffs ORDER BY created_at DESC LIMIT ?", safeLimit)
+      .exec<DiffRow>(
+        `SELECT id, workspace_id, workspace_name, file_path, operation, diff_text, additions, deletions, summary, created_at, can_revert, reverted_at
+         FROM diffs
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+        safeLimit
+      )
       .toArray();
     return rows.map(mapDiffRow);
+  }
+
+  private pruneDiffSnapshots(filePath: string): void {
+    this.ctx.storage.sql.exec(
+      `UPDATE diffs
+       SET before_content = NULL, can_revert = 0
+       WHERE file_path = ?
+         AND can_revert = 1
+         AND id NOT IN (
+           SELECT id FROM diffs
+           WHERE file_path = ? AND can_revert = 1
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?
+         )`,
+      filePath,
+      filePath,
+      MAX_SNAPSHOTS_PER_FILE
+    );
+    this.ctx.storage.sql.exec(
+      `UPDATE diffs
+       SET before_content = NULL, can_revert = 0
+       WHERE can_revert = 1
+         AND id NOT IN (
+           SELECT id FROM diffs
+           WHERE can_revert = 1
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?
+         )`,
+      MAX_SNAPSHOTS_PER_DEVICE
+    );
   }
 
   async listCommands(limit = 100): Promise<CommandRecord[]> {
@@ -846,6 +917,15 @@ export class RelayHub extends DurableObject<Env> {
     }
 
     if (res.diff) {
+      const existedBefore = res.diff.existedBefore ?? (res.diff.operation !== "create");
+      const rawBefore =
+        existedBefore && typeof res.diff.beforeContent === "string" ? res.diff.beforeContent : null;
+      const beforeContent =
+        rawBefore !== null && new TextEncoder().encode(rawBefore).length <= MAX_SNAPSHOT_BYTES
+          ? rawBefore
+          : null;
+      const canRevert = !existedBefore || beforeContent !== null;
+
       const diffRecord: DiffRecord = {
         id: crypto.randomUUID(),
         workspaceId: res.diff.workspaceId,
@@ -856,11 +936,13 @@ export class RelayHub extends DurableObject<Env> {
         additions: res.diff.additions,
         deletions: res.diff.deletions,
         summary: res.diff.summary,
-        createdAt: Date.now()
+        createdAt: Date.now(),
+        canRevert,
+        revertedAt: null
       };
       this.ctx.storage.sql.exec(
-        `INSERT INTO diffs (id, workspace_id, workspace_name, file_path, operation, diff_text, additions, deletions, summary, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO diffs (id, workspace_id, workspace_name, file_path, operation, diff_text, additions, deletions, summary, created_at, before_content, existed_before, can_revert, reverted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         diffRecord.id,
         diffRecord.workspaceId,
         diffRecord.workspaceName,
@@ -870,9 +952,15 @@ export class RelayHub extends DurableObject<Env> {
         diffRecord.additions,
         diffRecord.deletions,
         diffRecord.summary,
-        diffRecord.createdAt
+        diffRecord.createdAt,
+        beforeContent,
+        existedBefore ? 1 : 0,
+        canRevert ? 1 : 0,
+        null
       );
+      this.pruneDiffSnapshots(diffRecord.filePath);
       this.broadcastUi({ type: "diff_created", payload: diffRecord });
+      this.broadcastUi({ type: "diffs_updated", payload: await this.listDiffs(100) });
       this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
       this.addActivity(
         "diff",
@@ -885,6 +973,53 @@ export class RelayHub extends DurableObject<Env> {
     }
 
     return res.result;
+  }
+
+  async revertDiff(
+    diffId: string
+  ): Promise<{ ok: true; revertedDiffId: string; diffs: DiffRecord[] }> {
+    const rows = this.ctx.storage.sql
+      .exec<DiffSnapshotRow>(
+        `SELECT id, workspace_id, workspace_name, file_path, operation, diff_text, additions, deletions, summary, created_at, before_content, existed_before, can_revert, reverted_at
+         FROM diffs
+         WHERE id = ?`,
+        diffId
+      )
+      .toArray();
+    const row = rows[0];
+    if (!row) {
+      throw new Error("Diff record not found");
+    }
+    if (row.can_revert !== 1) {
+      throw new Error(
+        "Rollback snapshot is no longer available (expired by per-file limit or file exceeded 256 KB)"
+      );
+    }
+
+    const wsArgs = row.workspace_id ? { workspace: row.workspace_id } : {};
+    if (row.existed_before === 0 || row.operation === "create") {
+      await this.executeRemoteTool("delete_file", { path: row.file_path, ...wsArgs });
+    } else {
+      if (row.before_content === null) {
+        throw new Error("Rollback snapshot content is missing");
+      }
+      await this.executeRemoteTool("write_file", {
+        path: row.file_path,
+        content: row.before_content,
+        ...wsArgs
+      });
+    }
+
+    this.ctx.storage.sql.exec(
+      "UPDATE diffs SET reverted_at = ?, before_content = NULL, can_revert = 0 WHERE id = ?",
+      Date.now(),
+      diffId
+    );
+    this.addActivity("diff", `Reverted ${row.file_path}`, `Rolled back ${row.operation} (${diffId.slice(0, 8)})`, "warning");
+    const diffs = await this.listDiffs(100);
+    this.broadcastUi({ type: "diffs_updated", payload: diffs });
+    this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
+    return { ok: true, revertedDiffId: diffId, diffs };
   }
 
   async createPendingCommand(input: {

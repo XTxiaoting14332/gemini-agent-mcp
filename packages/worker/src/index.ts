@@ -162,6 +162,22 @@ async function handleDeviceScopedApi(
     return Response.json({ diffs: await hub.listDiffs(limit) });
   }
 
+  const diffRevertMatch = subPath.match(/^\/diffs\/([^/]+)\/revert$/);
+  if (diffRevertMatch?.[1] && request.method === "POST") {
+    try {
+      const result = await hub.revertDiff(decodeURIComponent(diffRevertMatch[1]));
+      return Response.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes("not found")
+        ? 404
+        : msg.includes("No local client")
+          ? 503
+          : 400;
+      return Response.json({ error: msg }, { status });
+    }
+  }
+
   if (subPath === "/commands" && request.method === "GET") {
     const limit = Number(url.searchParams.get("limit") ?? "100") || 100;
     return Response.json({ commands: await hub.listCommands(limit) });

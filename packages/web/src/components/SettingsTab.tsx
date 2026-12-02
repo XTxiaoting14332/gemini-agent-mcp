@@ -96,7 +96,11 @@ export function SettingsTab({
     setError(null);
     try {
       const updated = await api.updateSettings(activeDevice.deviceId, { executionMode: mode });
-      onSettingsUpdated(updated);
+      onSettingsUpdated(
+        settings?.gatewayTokenFull
+          ? { ...updated, gatewayTokenFull: settings.gatewayTokenFull }
+          : updated
+      );
       setMessage(`${t.msgModeSwitched}${mode}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to switch mode");
@@ -117,7 +121,11 @@ export function SettingsTab({
         gatewayHeaderName: headerName,
         commandTimeoutMs: ms
       });
-      onSettingsUpdated(updated);
+      onSettingsUpdated(
+        settings?.gatewayTokenFull
+          ? { ...updated, gatewayTokenFull: settings.gatewayTokenFull }
+          : updated
+      );
       setMessage(t.msgSettingsSaved);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save settings");

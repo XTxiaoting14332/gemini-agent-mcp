@@ -211,6 +211,8 @@ export default function App() {
         } else if (parsed.type === "diff_created") {
           const item = parsed.payload as DiffRecord;
           setDiffs((prev) => [item, ...prev.filter((d) => d.id !== item.id)].slice(0, 100));
+        } else if (parsed.type === "diffs_updated") {
+          setDiffs(parsed.payload as DiffRecord[]);
         } else if (parsed.type === "command_updated") {
           const item = parsed.payload as CommandRecord;
           setCommands((prev) => {
@@ -269,10 +271,10 @@ export default function App() {
     if (!effectiveDeviceId) return;
     const updated = await api.updateSettings(effectiveDeviceId, { executionMode: mode });
     setSettings((prev) =>
-      prev
+      prev && prev.deviceId === updated.deviceId
         ? {
             ...updated,
-            gatewayTokenFull: prev.gatewayTokenFull ?? updated.gatewayTokenFull
+            ...(prev.gatewayTokenFull ? { gatewayTokenFull: prev.gatewayTokenFull } : {})
           }
         : updated
     );
@@ -288,6 +290,13 @@ export default function App() {
     ]);
     setCommands(cmds.commands);
     setStatus(st);
+  }
+
+  async function handleRevertDiff(diffId: string) {
+    if (!effectiveDeviceId) return;
+    const res = await api.revertDiff(effectiveDeviceId, diffId);
+    setDiffs(res.diffs);
+    setStatus(await api.getStatus(effectiveDeviceId));
   }
 
   async function handleRevealDeviceToken() {
@@ -582,7 +591,13 @@ export default function App() {
               onNavigate={setTab}
             />
           )}
-          {tab === "diffs" && <DiffsTab diffs={diffs} />}
+          {tab === "diffs" && (
+            <DiffsTab
+              diffs={diffs}
+              clientOnline={status.online}
+              onRevertDiff={handleRevertDiff}
+            />
+          )}
           {tab === "commands" && (
             <CommandsTab commands={commands} onResolveCommand={handleResolveCommand} />
           )}

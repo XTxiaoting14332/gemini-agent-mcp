@@ -21,6 +21,8 @@ type DiffPayload struct {
 	Additions     int     `json:"additions"`
 	Deletions     int     `json:"deletions"`
 	Summary       string  `json:"summary"`
+	BeforeContent *string `json:"beforeContent,omitempty"`
+	ExistedBefore bool    `json:"existedBefore"`
 }
 
 type CommandResultPayload struct {

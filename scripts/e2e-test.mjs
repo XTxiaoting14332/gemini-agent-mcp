@@ -407,6 +407,45 @@ async function run() {
     });
     const { diffs } = await diffsRes.json();
     assert.equal(diffs.length, 2);
+    assert.equal(diffs[0].canRevert, true);
+
+    // Revert the latest edit diff and verify targetFile returns to "v = 1"
+    const revertRes = await fetch(
+      `${BASE_URL}/api/devices/${cfg1.deviceId}/diffs/${diffs[0].id}/revert`,
+      { method: "POST", headers: { Cookie: cookieHeader } }
+    );
+    assert.equal(revertRes.status, 200);
+    const revertJson = await revertRes.json();
+    assert.equal(revertJson.ok, true);
+    const revertedReadRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      { name: "read_file", arguments: { path: targetFile } },
+      customDevicePass
+    );
+    const revertedContent = JSON.parse(revertedReadRes.body.result.content[0].text).content;
+    assert.ok(revertedContent.includes("v = 1"));
+    assert.ok(!revertedContent.includes("v = 2"));
+
+    // Verify per-file 5-snapshot retention limit (6 edits to the same file -> 5 keep canRevert=true, oldest pruned)
+    const capFile = path.join(tempWs1, "cap.txt");
+    for (let i = 0; i < 6; i++) {
+      const capWrite = await mcpCall(
+        cfg1.mcpUrl,
+        "tools/call",
+        { name: "write_file", arguments: { path: capFile, content: `step ${i}\n` } },
+        customDevicePass
+      );
+      assert.equal(capWrite.body.result.isError, undefined);
+    }
+    const capDiffsRes = await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/diffs?limit=100`, {
+      headers: { Cookie: cookieHeader }
+    });
+    const capDiffsJson = await capDiffsRes.json();
+    const capDiffs = capDiffsJson.diffs.filter((d) => d.filePath === capFile);
+    assert.equal(capDiffs.length, 6);
+    assert.equal(capDiffs.filter((d) => d.canRevert).length, 5);
+    assert.equal(capDiffs[capDiffs.length - 1].canRevert, false);
 
     console.log("7. Testing AUTO & BYPASS command execution on Device 1...");
     const safeCmd = await mcpCall(

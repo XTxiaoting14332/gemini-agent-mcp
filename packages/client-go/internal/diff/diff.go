@@ -7,6 +7,8 @@ import (
 	"github.com/pmezard/go-difflib/difflib"
 )
 
+const maxSnapshotBytes = 256 * 1024
+
 func BuildDiffPayload(
 	filePath string,
 	oldContent string,
@@ -46,6 +48,13 @@ func BuildDiffPayload(
 		wsName = &name
 	}
 
+	existedBefore := operation != "create"
+	var beforeContent *string
+	if existedBefore && len(oldContent) <= maxSnapshotBytes {
+		bc := oldContent
+		beforeContent = &bc
+	}
+
 	return &protocol.DiffPayload{
 		WorkspaceID:   wsID,
 		WorkspaceName: wsName,
@@ -55,5 +64,7 @@ func BuildDiffPayload(
 		Additions:     additions,
 		Deletions:     deletions,
 		Summary:       summary,
+		BeforeContent: beforeContent,
+		ExistedBefore: existedBefore,
 	}
 }
