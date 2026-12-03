@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gemini-mcp/client-go/internal/diff"
@@ -75,11 +76,14 @@ var ignoredDirs = map[string]bool{
 }
 
 type limitedBuffer struct {
+	mu  sync.Mutex
 	buf bytes.Buffer
 	max int
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	remaining := l.max - l.buf.Len()
 	if remaining > 0 {
 		if len(p) > remaining {
@@ -92,6 +96,8 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func (l *limitedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.buf.String()
 }
 
@@ -155,6 +161,7 @@ func runProcess(ctx context.Context, cwd, name string, arg ...string) (int, stri
 	start := time.Now()
 	cmd := exec.CommandContext(ctx, name, arg...)
 	cmd.Dir = cwd
+	configureProcessGroup(cmd)
 	var stdout limitedBuffer
 	var stderr limitedBuffer
 	stdout.max = maxCmdOutputBytes

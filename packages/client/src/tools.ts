@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -36,6 +36,42 @@ function looksBinary(buf: Buffer): boolean {
   return buf.subarray(0, 8192).includes(0);
 }
 
+function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (!pid) {
+    try {
+      child.kill(signal);
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  if (process.platform === "win32") {
+    try {
+      spawn("taskkill", ["/T", "/F", "/PID", String(pid)], {
+        stdio: "ignore",
+        windowsHide: true
+      });
+    } catch {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function execShellCommand(
   command: string,
   cwd: string,
@@ -46,6 +82,7 @@ function execShellCommand(
     const child = spawn(command, {
       cwd,
       shell: true,
+      detached: process.platform !== "win32",
       env: process.env,
       stdio: ["ignore", "pipe", "pipe"]
     });
@@ -53,11 +90,41 @@ function execShellCommand(
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    let hardTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanupTimers = () => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (hardTimer) clearTimeout(hardTimer);
+    };
+
+    const finish = (result: { exitCode: number; stdout: string; stderr: string; durationMs: number }) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      resolve(result);
+    };
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 2000).unref();
+      killProcessTree(child, "SIGTERM");
+      killTimer = setTimeout(() => {
+        killProcessTree(child, "SIGKILL");
+      }, 500);
+      killTimer.unref();
+      hardTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish({
+          exitCode: 124,
+          stdout,
+          stderr: `${stderr}\n[Timed out after ${timeoutMs}ms]`.trim(),
+          durationMs: Date.now() - start
+        });
+      }, 3000);
+      hardTimer.unref();
     }, timeoutMs);
 
     child.stdout?.on("data", (chunk: Buffer) => {
@@ -73,8 +140,7 @@ function execShellCommand(
     });
 
     child.on("error", (err) => {
-      clearTimeout(timer);
-      resolve({
+      finish({
         exitCode: 1,
         stdout,
         stderr: `${stderr}\n${err.message}`.trim(),
@@ -83,10 +149,9 @@ function execShellCommand(
     });
 
     child.on("close", (code) => {
-      clearTimeout(timer);
       const durationMs = Date.now() - start;
       const suffix = timedOut ? `\n[Timed out after ${timeoutMs}ms]` : "";
-      resolve({
+      finish({
         exitCode: timedOut ? 124 : (code ?? 1),
         stdout,
         stderr: `${stderr}${suffix}`.trim(),

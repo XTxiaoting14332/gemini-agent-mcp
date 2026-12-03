@@ -788,6 +788,59 @@ async function run() {
     );
     assert.equal(writeSkillRes.body.result.isError, true);
 
+    console.log("9. Testing command timeout process-tree cleanup & output preservation (Go + Node)...");
+    const addWs2Res = await fetch(`${BASE_URL}/api/devices/${cfg2.deviceId}/workspaces`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+      body: JSON.stringify({ name: "e2e-ws2", path: tempWs2, description: "Device 2 WS" })
+    });
+    assert.equal(addWs2Res.status, 201);
+
+    await Promise.all([
+      fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/settings`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+        body: JSON.stringify({ executionMode: "bypass", commandTimeoutMs: 5000 })
+      }),
+      fetch(`${BASE_URL}/api/devices/${cfg2.deviceId}/settings`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+        body: JSON.stringify({ executionMode: "bypass", commandTimeoutMs: 5000 })
+      })
+    ]);
+
+    const timeoutCmdText = "echo before_timeout_e2e && sleep 30 & wait";
+    const [timeoutRes1, timeoutRes2] = await Promise.all([
+      mcpCall(
+        cfg1.mcpUrl,
+        "tools/call",
+        { name: "run_command", arguments: { command: timeoutCmdText, cwd: tempWs1 } },
+        customDevicePass
+      ),
+      mcpCall(
+        cfg2.mcpUrl,
+        "tools/call",
+        { name: "run_command", arguments: { command: timeoutCmdText, cwd: tempWs2 } },
+        cfg2.gatewayToken
+      )
+    ]);
+
+    for (const [label, res] of [
+      ["Go client", timeoutRes1],
+      ["Node client", timeoutRes2]
+    ]) {
+      const payload = JSON.parse(res.body.result.content[0].text);
+      assert.equal(payload.exit_code, 124, `${label} expected exit_code 124, got ${JSON.stringify(payload)}`);
+      assert.ok(
+        payload.stdout.includes("before_timeout_e2e"),
+        `${label} expected stdout to include pre-timeout output, got ${JSON.stringify(payload)}`
+      );
+      assert.ok(
+        payload.stderr.includes("[Timed out"),
+        `${label} expected stderr to include timeout marker, got ${JSON.stringify(payload)}`
+      );
+    }
+
     console.log("ALL MULTI-DEVICE E2E CHECKS PASSED!");
   } finally {
     killProcessTree(clientProc1);
