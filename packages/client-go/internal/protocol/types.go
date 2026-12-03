@@ -33,15 +33,22 @@ type CommandResultPayload struct {
 	Cwd        string `json:"cwd"`
 }
 
+type SkillsConfigHint struct {
+	Enabled      *bool    `json:"enabled,omitempty"`
+	AutoDiscover *bool    `json:"autoDiscover,omitempty"`
+	CustomPaths  []string `json:"customPaths,omitempty"`
+}
+
 type ClientHelloPayload struct {
-	Type        string `json:"type"`
-	DeviceID    string `json:"deviceId"`
-	Name        string `json:"name"`
-	Hostname    string `json:"hostname"`
-	Platform    string `json:"platform"`
-	Arch        string `json:"arch"`
-	NodeVersion string `json:"nodeVersion"`
-	PID         int    `json:"pid"`
+	Type         string            `json:"type"`
+	DeviceID     string            `json:"deviceId"`
+	Name         string            `json:"name"`
+	Hostname     string            `json:"hostname"`
+	Platform     string            `json:"platform"`
+	Arch         string            `json:"arch"`
+	NodeVersion  string            `json:"nodeVersion"`
+	PID          int               `json:"pid"`
+	SkillsConfig *SkillsConfigHint `json:"skillsConfig,omitempty"`
 }
 
 type DeviceAssignedPayload struct {

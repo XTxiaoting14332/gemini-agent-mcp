@@ -31,7 +31,7 @@ export function resolveRealPathSafe(targetPath: string): string {
   return path.join(realBase, ...missingSegments);
 }
 
-function isInsideRoot(candidate: string, root: string): boolean {
+export function isInsideRoot(candidate: string, root: string): boolean {
   const rel = path.relative(root, candidate);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }

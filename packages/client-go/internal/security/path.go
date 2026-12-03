@@ -49,7 +49,7 @@ func ResolveRealPathSafe(targetPath string) (string, error) {
 	return filepath.Join(parts...), nil
 }
 
-func isInsideRoot(candidate, root string) bool {
+func IsInsideRoot(candidate, root string) bool {
 	rel, err := filepath.Rel(root, candidate)
 	if err != nil {
 		return false
@@ -132,7 +132,7 @@ func ResolveSafePath(inputPath, workspaceArg string, workspaces []protocol.Works
 		if err != nil {
 			continue
 		}
-		if isInsideRoot(realCandidate, realRoot) {
+		if IsInsideRoot(realCandidate, realRoot) {
 			rel, err := filepath.Rel(realRoot, realCandidate)
 			if err != nil || rel == "" {
 				rel = "."

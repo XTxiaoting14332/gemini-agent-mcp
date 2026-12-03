@@ -6,6 +6,8 @@ import type {
   ExecutionMode,
   GlobalSettings,
   PublicSettings,
+  SkillsConfig,
+  SkillsState,
   SystemStatus,
   TodoListState,
   Workspace
@@ -160,6 +162,20 @@ export const api = {
   clearTodoList: (deviceId: string) =>
     requestJson<{ todoList: TodoListState }>(`${devBase(deviceId)}/todos`, {
       method: "DELETE"
+    }),
+
+  getSkills: (deviceId: string) =>
+    requestJson<SkillsState>(`${devBase(deviceId)}/skills`),
+
+  updateSkills: (deviceId: string, patch: Partial<SkillsConfig>) =>
+    requestJson<SkillsState>(`${devBase(deviceId)}/skills`, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
+
+  rescanSkills: (deviceId: string) =>
+    requestJson<SkillsState>(`${devBase(deviceId)}/skills/rescan`, {
+      method: "POST"
     })
 };
 

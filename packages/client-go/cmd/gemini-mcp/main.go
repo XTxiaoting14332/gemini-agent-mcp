@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gemini-mcp/client-go/internal/config"
+	"github.com/gemini-mcp/client-go/internal/protocol"
 	"github.com/gemini-mcp/client-go/internal/ws"
 )
 
@@ -58,7 +59,9 @@ Options:
   --token <token>     Client registration token (or env GEMINI_MCP_CLIENT_TOKEN)
   --device-id <id>    Explicit unique device ID (auto-generated & saved if omitted)
   --name <label>      Display name for this device (defaults to hostname)
-  --save              Persist CLI --url / --token / --name overrides into config file
+  --skills            Enable read-only local Agent Skills discovery (~/.agents/skills, etc.)
+  --skills-dir <dirs> Comma-separated custom Agent Skills root directories (implies --skills)
+  --save              Persist CLI --url / --token / --name / --skills overrides into config file
   --help              Show this help message
 `)
 }
@@ -180,6 +183,34 @@ func main() {
 
 	shouldSave := command == "init" || bools["save"] || !fileExists || prompted
 
+	var skillsDirs []string
+	if rawDirs := strings.TrimSpace(values["skills-dir"]); rawDirs != "" {
+		for _, part := range strings.Split(rawDirs, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				skillsDirs = append(skillsDirs, trimmed)
+			}
+		}
+	} else if len(fileConfig.SkillsDirs) > 0 {
+		skillsDirs = append(skillsDirs, fileConfig.SkillsDirs...)
+	}
+
+	var skillsConfigHint *protocol.SkillsConfigHint
+	if bools["skills"] || len(skillsDirs) > 0 || fileConfig.EnableSkills != nil || fileConfig.AutoDiscoverSkills != nil {
+		enabledVal := bools["skills"] || len(values["skills-dir"]) > 0
+		if !enabledVal && fileConfig.EnableSkills != nil {
+			enabledVal = *fileConfig.EnableSkills
+		}
+		autoDiscoverVal := true
+		if fileConfig.AutoDiscoverSkills != nil {
+			autoDiscoverVal = *fileConfig.AutoDiscoverSkills
+		}
+		skillsConfigHint = &protocol.SkillsConfigHint{
+			Enabled:      &enabledVal,
+			AutoDiscover: &autoDiscoverVal,
+			CustomPaths:  skillsDirs,
+		}
+	}
+
 	if serverURL == "" || clientToken == "" {
 		fmt.Fprintf(os.Stderr, "Error: Missing serverUrl or clientToken.\nPass --url and --token, or configure them in %s.\n\n", configPath)
 		printHelp()
@@ -192,6 +223,11 @@ func main() {
 		nextCfg.ClientToken = clientToken
 		nextCfg.DeviceID = deviceID
 		nextCfg.DeviceName = deviceName
+		if skillsConfigHint != nil {
+			nextCfg.EnableSkills = skillsConfigHint.Enabled
+			nextCfg.AutoDiscoverSkills = skillsConfigHint.AutoDiscover
+			nextCfg.SkillsDirs = skillsConfigHint.CustomPaths
+		}
 		nextCfg.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		if err := config.SaveConfig(configPath, nextCfg); err != nil {
 			fmt.Fprintf(os.Stderr, "[gemini-mcp] Failed to save config: %v\n", err)
@@ -215,6 +251,7 @@ func main() {
 		Name:                 deviceName,
 		ConfigPath:           configPath,
 		SaveConnectionFields: shouldSave,
+		SkillsConfig:         skillsConfigHint,
 	})
 	client.Run(ctx)
 	fmt.Println("\n[gemini-mcp] Shutdown complete.")

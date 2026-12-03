@@ -121,6 +121,32 @@ export interface SystemStatus {
   commandCount: number;
 }
 
+export interface SkillsConfig {
+  enabled: boolean;
+  autoDiscover: boolean;
+  customPaths: string[];
+}
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  source: string;
+  rootPath: string;
+  skillDir: string;
+  skillFile: string;
+}
+
+export interface SkillsIndexState {
+  skills: SkillSummary[];
+  scannedRoots: string[];
+  updatedAt: number | null;
+}
+
+export interface SkillsState {
+  config: SkillsConfig;
+  index: SkillsIndexState;
+}
+
 export interface ClientHelloPayload {
   type: "client_hello";
   deviceId: string;
@@ -130,6 +156,7 @@ export interface ClientHelloPayload {
   arch: string;
   nodeVersion: string;
   pid: number;
+  skillsConfig?: Partial<SkillsConfig>;
 }
 
 export interface DeviceAssignedPayload {
@@ -197,7 +224,8 @@ export interface UiEvent {
     | "workspace_updated"
     | "settings_updated"
     | "activity_created"
-    | "todo_updated";
+    | "todo_updated"
+    | "skills_updated";
   payload: unknown;
 }
 
@@ -402,7 +430,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "run_command",
     description:
-      "Execute a shell command inside an enabled workspace. In 'auto' mode, you MUST evaluate risk_level ('safe' | 'moderate' | 'high') and risk_reason. If risk is 'moderate' or 'high' (or upgraded by safety policy), the server returns APPROVAL_REQUIRED with an approval_id: ask the user in chat to reply '允许' or '拒绝'. If approved, call run_command again with the exact same command, cwd, user_approved=true, and approval_id. If rejected, call reject_command(approval_id).",
+      "Execute a shell command inside an enabled workspace. In 'auto' mode, evaluate optional risk_level ('safe' | 'moderate' | 'high') and risk_reason; if omitted, risk_level defaults to 'moderate'. If risk is 'moderate' or 'high' (or upgraded by safety policy), the server returns APPROVAL_REQUIRED with an approval_id: ask the user in chat to reply '允许' or '拒绝'. If approved, call run_command again with the exact same command, cwd, user_approved=true, and approval_id. If rejected, call reject_command(approval_id).",
     inputSchema: {
       type: "object",
       properties: {
@@ -422,11 +450,11 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: "string",
           enum: ["safe", "moderate", "high"],
           description:
-            "Model-assessed risk level: 'safe' (read-only/status/tests/lint), 'moderate' (installs/builds/file mutations/git commit), 'high' (deletions/system changes/network scripts/force git)."
+            "Optional model-assessed risk level (defaults to 'moderate' if omitted): 'safe' (read-only/status/tests/lint), 'moderate' (installs/builds/file mutations/git commit), 'high' (deletions/system changes/network scripts/force git)."
         },
         risk_reason: {
           type: "string",
-          description: "Brief explanation of why this command has the specified risk level."
+          description: "Optional brief explanation of why this command has the specified risk level."
         },
         user_approved: {
           type: "boolean",
@@ -437,7 +465,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           description: "Approval ID returned by the prior APPROVAL_REQUIRED response."
         }
       },
-      required: ["command", "risk_level", "risk_reason"]
+      required: ["command"]
     }
   },
   {
@@ -550,6 +578,40 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         }
       },
       required: ["action"]
+    }
+  },
+  {
+    name: "list_skills",
+    description:
+      "List available read-only local Agent Skills (name, description, source) discovered on the connected machine. Only populated when Agent Skills support is enabled on the device.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        refresh: {
+          type: "boolean",
+          description: "Set to true to force an immediate rescan on the local client before returning results."
+        }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "read_skill",
+    description:
+      "Load a discovered local Agent Skill's SKILL.md instructions (or a relative read-only reference file inside that skill's directory). Use this on-demand whenever a user request matches a skill's description.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          description: "Name of the Agent Skill (from server instructions or list_skills)."
+        },
+        file: {
+          type: "string",
+          description: "Optional relative file path within the skill directory (defaults to 'SKILL.md')."
+        }
+      },
+      required: ["name"]
     }
   }
 ];

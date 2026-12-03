@@ -10,14 +10,17 @@ import (
 )
 
 type ClientConfig struct {
-	ServerURL         string `json:"serverUrl"`
-	ClientToken       string `json:"clientToken"`
-	DeviceID          string `json:"deviceId"`
-	DeviceName        string `json:"deviceName"`
-	McpURL            string `json:"mcpUrl,omitempty"`
-	GatewayToken      string `json:"gatewayToken,omitempty"`
-	GatewayHeaderName string `json:"gatewayHeaderName,omitempty"`
-	UpdatedAt         string `json:"updatedAt,omitempty"`
+	ServerURL          string   `json:"serverUrl"`
+	ClientToken        string   `json:"clientToken"`
+	DeviceID           string   `json:"deviceId"`
+	DeviceName         string   `json:"deviceName"`
+	McpURL             string   `json:"mcpUrl,omitempty"`
+	GatewayToken       string   `json:"gatewayToken,omitempty"`
+	GatewayHeaderName  string   `json:"gatewayHeaderName,omitempty"`
+	EnableSkills       *bool    `json:"enableSkills,omitempty"`
+	AutoDiscoverSkills *bool    `json:"autoDiscoverSkills,omitempty"`
+	SkillsDirs         []string `json:"skillsDirs,omitempty"`
+	UpdatedAt          string   `json:"updatedAt,omitempty"`
 }
 
 func DefaultConfigPath() (string, error) {

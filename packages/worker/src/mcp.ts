@@ -1,6 +1,7 @@
 import {
   MCP_TOOLS,
   assessCommandRisk,
+  type SkillsState,
   type Workspace
 } from "@gemini-mcp/shared";
 import { constantTimeEquals } from "./auth.js";
@@ -137,6 +138,34 @@ function extractGatewayToken(request: Request, headerName: string): string | nul
   return null;
 }
 
+function buildSkillsInstructionsSuffix(skillsState: SkillsState): string {
+  if (!skillsState.config.enabled || skillsState.index.skills.length === 0) {
+    return "";
+  }
+  const lines: string[] = [];
+  let charCount = 0;
+  const maxEntries = 40;
+  const maxChars = 4000;
+  for (const skill of skillsState.index.skills.slice(0, maxEntries)) {
+    const desc = skill.description ? skill.description.replace(/\s+/g, " ").trim() : "No description";
+    const line = `- ${skill.name}: ${desc}`;
+    if (charCount + line.length + 1 > maxChars && lines.length > 0) {
+      break;
+    }
+    lines.push(line);
+    charCount += line.length + 1;
+  }
+  const omitted = skillsState.index.skills.length - lines.length;
+  const moreNote = omitted > 0 ? `\n(${omitted} more skills available via list_skills)` : "";
+  return `\n\nAvailable read-only local Agent Skills (call read_skill with { name } when a user request matches a skill description before acting; call list_skills to refresh or see all):\n${lines.join("\n")}${moreNote}`;
+}
+
+function normalizeWorkspacePath(p: string): string {
+  const trimmed = p.trim();
+  const stripped = trimmed.replace(/[\\/]+$/, "");
+  return stripped || trimmed;
+}
+
 function resolveCommandWorkspaceAndCwd(
   workspaces: Workspace[],
   cwdArg: unknown,
@@ -147,8 +176,11 @@ function resolveCommandWorkspaceAndCwd(
 
   if (typeof workspaceArg === "string" && workspaceArg.trim().length > 0) {
     const needle = workspaceArg.trim();
+    const normNeedle = normalizeWorkspacePath(needle);
     matchedWorkspace =
-      enabledWorkspaces.find((w) => w.id === needle || w.name === needle || w.path === needle) ?? null;
+      enabledWorkspaces.find(
+        (w) => w.id === needle || w.name === needle || normalizeWorkspacePath(w.path) === normNeedle
+      ) ?? null;
     if (!matchedWorkspace) {
       throw new Error(`Enabled workspace '${needle}' not found`);
     }
@@ -157,11 +189,13 @@ function resolveCommandWorkspaceAndCwd(
   const rawCwd = typeof cwdArg === "string" ? cwdArg.trim() : "";
 
   if (rawCwd.length > 0) {
+    const normCwd = normalizeWorkspacePath(rawCwd);
     if (!matchedWorkspace) {
       matchedWorkspace =
-        enabledWorkspaces.find(
-          (w) => rawCwd === w.path || rawCwd.startsWith(`${w.path}/`)
-        ) ?? null;
+        enabledWorkspaces.find((w) => {
+          const wPath = normalizeWorkspacePath(w.path);
+          return normCwd === wPath || normCwd.startsWith(`${wPath}/`);
+        }) ?? null;
     }
     if (rawCwd.startsWith("/")) {
       if (!matchedWorkspace) {
@@ -178,17 +212,18 @@ function resolveCommandWorkspaceAndCwd(
         throw new Error("Relative cwd requires 'workspace' parameter when multiple workspaces exist");
       }
     }
+    const basePath = normalizeWorkspacePath(matchedWorkspace.path);
     const cleanedRel = rawCwd.replace(/^\.\/+/, "");
-    const resolved = cleanedRel ? `${matchedWorkspace.path}/${cleanedRel}` : matchedWorkspace.path;
+    const resolved = cleanedRel ? `${basePath}/${cleanedRel}` : basePath;
     return { cwd: resolved, workspace: matchedWorkspace };
   }
 
   if (matchedWorkspace) {
-    return { cwd: matchedWorkspace.path, workspace: matchedWorkspace };
+    return { cwd: normalizeWorkspacePath(matchedWorkspace.path), workspace: matchedWorkspace };
   }
   if (enabledWorkspaces.length === 1) {
     const only = enabledWorkspaces[0]!;
-    return { cwd: only.path, workspace: only };
+    return { cwd: normalizeWorkspacePath(only.path), workspace: only };
   }
   throw new Error(
     "Missing 'cwd' or 'workspace'. Call list_workspaces first to see available workspace paths."
@@ -201,8 +236,39 @@ async function handleToolCall(
   args: Record<string, unknown>
 ): Promise<McpToolCallResult> {
   if (name === "list_workspaces") {
-    const workspaces = await hub.listWorkspaces();
-    return mcpTextResult({ workspaces });
+    const [workspaces, skillsState] = await Promise.all([hub.listWorkspaces(), hub.getSkillsState()]);
+    return mcpTextResult({
+      workspaces,
+      skills_enabled: skillsState.config.enabled,
+      skills_count: skillsState.index.skills.length
+    });
+  }
+
+  if (name === "list_skills") {
+    const refresh = args.refresh === true;
+    const state = refresh
+      ? await hub.rescanSkills(false).catch(() => hub.getSkillsState())
+      : await hub.getSkillsState();
+    return mcpTextResult({
+      enabled: state.config.enabled,
+      count: state.index.skills.length,
+      skills: state.index.skills.map((s) => ({
+        name: s.name,
+        description: s.description,
+        source: s.source
+      })),
+      updated_at: state.index.updatedAt
+    });
+  }
+
+  if (name === "read_skill") {
+    const skillName = typeof args.name === "string" ? args.name.trim() : "";
+    if (!skillName) {
+      return mcpTextResult({ error: "Missing required parameter: name" }, true);
+    }
+    const file = typeof args.file === "string" ? args.file.trim() : undefined;
+    const result = await hub.readSkill(skillName, file);
+    return mcpTextResult(result);
   }
 
   if (name === "manage_todo_list") {
@@ -244,49 +310,12 @@ async function handleToolCall(
     });
   }
 
-  const isMutatingTool =
-    name === "write_file" ||
-    name === "edit_file" ||
-    name === "delete_file" ||
-    (name === "run_command" && args.user_approved !== true);
-  if (isMutatingTool) {
-    const gate = await hub.checkAndRecordTodoGate();
-    if (!gate.allowed) {
-      return mcpTextResult(
-        {
-          status: "TODO_LIST_REQUIRED",
-          error: "Long/multi-step task detected without an active todo list.",
-          recent_untracked_mutations: gate.recentMutations,
-          instruction_to_assistant:
-            "STOP. Before continuing this multi-step task, call manage_todo_list with action='set', a concise title, and your ordered checklist items (marking the current step 'in_progress'). Then retry this tool call. Update items as you complete them and call action='clear' when finished."
-        },
-        true
-      );
-    }
-  }
-
-  if (name === "reject_command") {
-    const approvalId = typeof args.approval_id === "string" ? args.approval_id.trim() : "";
-    if (!approvalId) {
-      return mcpTextResult({ error: "Missing required parameter: approval_id" }, true);
-    }
-    const reason = typeof args.reason === "string" ? args.reason : undefined;
-    const updated = await hub.resolvePendingCommand(approvalId, "reject", reason);
-    if (!updated) {
-      return mcpTextResult({ error: `Approval ID '${approvalId}' not found` }, true);
-    }
-    return mcpTextResult({
-      status: "REJECTED",
-      approval_id: updated.id,
-      command: updated.command,
-      message: "Command execution cancelled as requested by user."
-    });
-  }
-
   if (name === "run_command") {
     const command = typeof args.command === "string" ? args.command : "";
     if (!command.trim()) {
-      return mcpTextResult({ error: "Missing required parameter: command" }, true);
+      const errMsg = "Missing required parameter: command";
+      await hub.recordActivity("command", "run_command validation failed", errMsg, "error");
+      return mcpTextResult({ error: errMsg }, true);
     }
 
     const [settings, workspaces] = await Promise.all([
@@ -298,10 +327,25 @@ async function handleToolCall(
     try {
       resolved = resolveCommandWorkspaceAndCwd(workspaces, args.cwd, args.workspace);
     } catch (err) {
-      return mcpTextResult(
-        { error: err instanceof Error ? err.message : String(err) },
-        true
-      );
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await hub.recordActivity("command", "run_command validation failed", errMsg, "error");
+      return mcpTextResult({ error: errMsg }, true);
+    }
+
+    if (args.user_approved !== true) {
+      const gate = await hub.checkAndRecordTodoGate();
+      if (!gate.allowed) {
+        return mcpTextResult(
+          {
+            status: "TODO_LIST_REQUIRED",
+            error: "Long/multi-step task detected without an active todo list.",
+            recent_untracked_mutations: gate.recentMutations,
+            instruction_to_assistant:
+              "STOP. Before continuing this multi-step task, call manage_todo_list with action='set', a concise title, and your ordered checklist items (marking the current step 'in_progress'). Then retry this tool call. Update items as you complete them and call action='clear' when finished."
+          },
+          true
+        );
+      }
     }
 
     const assessment = assessCommandRisk(command, args.risk_level, args.risk_reason);
@@ -459,6 +503,22 @@ async function handleToolCall(
     throw new Error(`Unknown MCP tool: ${name}`);
   }
 
+  if (name === "write_file" || name === "edit_file" || name === "delete_file") {
+    const gate = await hub.checkAndRecordTodoGate();
+    if (!gate.allowed) {
+      return mcpTextResult(
+        {
+          status: "TODO_LIST_REQUIRED",
+          error: "Long/multi-step task detected without an active todo list.",
+          recent_untracked_mutations: gate.recentMutations,
+          instruction_to_assistant:
+            "STOP. Before continuing this multi-step task, call manage_todo_list with action='set', a concise title, and your ordered checklist items (marking the current step 'in_progress'). Then retry this tool call. Update items as you complete them and call action='clear' when finished."
+        },
+        true
+      );
+    }
+  }
+
   const result = await hub.executeRemoteTool(name, args);
   return mcpToolResult(result);
 }
@@ -487,6 +547,9 @@ async function processSingleRpc(
         ? requestedVersion
         : "2025-11-25";
       const sessionId = crypto.randomUUID();
+      const skillsState = await hub.getSkillsState();
+      const baseInstructions =
+        "Remote local-machine coding harness connected via WebSocket Relay. Always call list_workspaces first to inspect registered local workspace paths. Simple 1-2 step tasks need no todo list; for multi-step/long tasks (3+ steps, multi-file changes, refactors), create a checklist first with manage_todo_list (action='set') before modifying files or running commands, update step statuses as you progress, and ALWAYS call manage_todo_list(action='clear') immediately when all steps are completed before giving your final answer. In 'auto' mode, evaluate command risk honestly and ask the user to reply '允许' or '拒绝' whenever run_command returns APPROVAL_REQUIRED.";
       return {
         sessionId,
         response: jsonRpcOk(id, {
@@ -500,8 +563,7 @@ async function processSingleRpc(
             name: "gemini-mcp-gateway",
             version: "1.0.0"
           },
-          instructions:
-            "Remote local-machine coding harness connected via WebSocket Relay. Always call list_workspaces first to inspect registered local workspace paths. Simple 1-2 step tasks need no todo list; for multi-step/long tasks (3+ steps, multi-file changes, refactors), create a checklist first with manage_todo_list (action='set') before modifying files or running commands, update step statuses as you progress, and ALWAYS call manage_todo_list(action='clear') immediately when all steps are completed before giving your final answer. In 'auto' mode, evaluate command risk honestly and ask the user to reply '允许' or '拒绝' whenever run_command returns APPROVAL_REQUIRED."
+          instructions: `${baseInstructions}${buildSkillsInstructionsSuffix(skillsState)}`
         })
       };
     }
@@ -548,6 +610,12 @@ async function processSingleRpc(
               name: "Registered Workspaces",
               description: "Current local workspaces and execution mode status",
               mimeType: "application/json"
+            },
+            {
+              uri: "gemini-mcp://skills",
+              name: "Local Agent Skills",
+              description: "Read-only index of discovered local Agent Skills (SKILL.md)",
+              mimeType: "application/json"
             }
           ]
         })
@@ -565,6 +633,33 @@ async function processSingleRpc(
                 uri,
                 mimeType: "application/json",
                 text: JSON.stringify({ status, workspaces }, null, 2)
+              }
+            ]
+          })
+        };
+      }
+      if (uri === "gemini-mcp://skills") {
+        const state = await hub.getSkillsState();
+        return {
+          response: jsonRpcOk(id, {
+            contents: [
+              {
+                uri,
+                mimeType: "application/json",
+                text: JSON.stringify(
+                  {
+                    enabled: state.config.enabled,
+                    autoDiscover: state.config.autoDiscover,
+                    skills: state.index.skills.map((s) => ({
+                      name: s.name,
+                      description: s.description,
+                      source: s.source
+                    })),
+                    updatedAt: state.index.updatedAt
+                  },
+                  null,
+                  2
+                )
               }
             ]
           })

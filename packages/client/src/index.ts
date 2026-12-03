@@ -54,7 +54,9 @@ Options:
   --token <token>     Client registration token (or env GEMINI_MCP_CLIENT_TOKEN)
   --device-id <id>    Explicit unique device ID (auto-generated & saved if omitted)
   --name <label>      Display name for this device (defaults to hostname)
-  --save              Persist CLI --url / --token / --name overrides into config file
+  --skills            Enable read-only local Agent Skills discovery (~/.agents/skills, etc.)
+  --skills-dir <dirs> Comma-separated custom Agent Skills root directories (implies --skills)
+  --save              Persist CLI --url / --token / --name / --skills overrides into config file
   --help              Show this help message
 `);
 }
@@ -176,6 +178,28 @@ async function main(): Promise<void> {
 
   const shouldSave = command === "init" || flags.save === true || !fileExists || prompted;
 
+  const rawSkillsDir = typeof flags["skills-dir"] === "string" ? flags["skills-dir"].trim() : "";
+  const skillsDirs = rawSkillsDir
+    ? rawSkillsDir
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : fileConfig.skillsDirs;
+
+  const hasSkillsHint =
+    flags.skills === true ||
+    Boolean(rawSkillsDir) ||
+    fileConfig.enableSkills !== undefined ||
+    fileConfig.autoDiscoverSkills !== undefined;
+
+  const skillsConfigHint = hasSkillsHint
+    ? {
+        enabled: flags.skills === true || Boolean(rawSkillsDir) || fileConfig.enableSkills === true,
+        autoDiscover: fileConfig.autoDiscoverSkills ?? true,
+        ...(skillsDirs && skillsDirs.length > 0 ? { customPaths: skillsDirs } : {})
+      }
+    : undefined;
+
   if (!url || !token) {
     console.error(
       `Error: Missing serverUrl or clientToken.\nPass --url and --token, or configure them in ${configPath}.\n`
@@ -191,6 +215,13 @@ async function main(): Promise<void> {
       clientToken: token,
       deviceId,
       deviceName: name,
+      ...(skillsConfigHint
+        ? {
+            enableSkills: skillsConfigHint.enabled,
+            autoDiscoverSkills: skillsConfigHint.autoDiscover,
+            skillsDirs: skillsConfigHint.customPaths ?? fileConfig.skillsDirs
+          }
+        : {}),
       updatedAt: new Date().toISOString()
     };
     saveConfigFile(configPath, nextConfig);
@@ -208,7 +239,8 @@ async function main(): Promise<void> {
     deviceId,
     name,
     configPath,
-    saveConnectionFields: shouldSave
+    saveConnectionFields: shouldSave,
+    ...(skillsConfigHint ? { skillsConfig: skillsConfigHint } : {})
   });
   client.start();
 

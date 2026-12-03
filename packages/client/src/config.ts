@@ -11,6 +11,9 @@ export interface ClientConfig {
   mcpUrl?: string;
   gatewayToken?: string;
   gatewayHeaderName?: string;
+  enableSkills?: boolean;
+  autoDiscoverSkills?: boolean;
+  skillsDirs?: string[];
   updatedAt?: string;
 }
 

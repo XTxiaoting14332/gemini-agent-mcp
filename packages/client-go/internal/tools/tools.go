@@ -115,6 +115,26 @@ func getBool(args map[string]any, key string, fallback bool) bool {
 	return fallback
 }
 
+func getStringSlice(args map[string]any, key string) []string {
+	if args == nil {
+		return nil
+	}
+	raw, ok := args[key].([]any)
+	if !ok {
+		if strs, ok := args[key].([]string); ok {
+			return strs
+		}
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func getInt(args map[string]any, key string, fallback int) (int, bool) {
 	if args == nil {
 		return fallback, false
@@ -271,6 +291,31 @@ func errResp(requestID string, err error) protocol.ToolResponsePayload {
 
 func HandleToolRequest(req protocol.ToolRequestPayload) protocol.ToolResponsePayload {
 	switch req.Tool {
+	case "scan_skills":
+		autoDiscover := getBool(req.Args, "autoDiscover", true)
+		customPaths := getStringSlice(req.Args, "customPaths")
+		return protocol.ToolResponsePayload{
+			Type:      "tool_response",
+			RequestID: req.RequestID,
+			OK:        true,
+			Result:    ScanSkills(autoDiscover, customPaths),
+		}
+
+	case "read_skill":
+		name := getString(req.Args, "name")
+		skillDir := getString(req.Args, "skillDir")
+		relFile := getString(req.Args, "file")
+		result, err := ReadSkillFile(name, skillDir, relFile)
+		if err != nil {
+			return errResp(req.RequestID, err)
+		}
+		return protocol.ToolResponsePayload{
+			Type:      "tool_response",
+			RequestID: req.RequestID,
+			OK:        true,
+			Result:    result,
+		}
+
 	case "verify_workspace":
 		target := getString(req.Args, "path")
 		realPath, err := security.ResolveRealPathSafe(target)

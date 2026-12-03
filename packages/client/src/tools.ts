@@ -5,6 +5,7 @@ import path from "node:path";
 import type { ToolRequestPayload, ToolResponsePayload, Workspace } from "@gemini-mcp/shared";
 import { buildDiffPayload } from "./diff.js";
 import { resolveRealPathSafe, resolveSafePath } from "./security.js";
+import { readSkillFile, scanSkills } from "./skills.js";
 
 const IGNORED_DIRS = new Set([".git", "node_modules", ".next", ".wrangler", "dist", ".turbo"]);
 const MAX_READ_BYTES = 512 * 1024;
@@ -152,6 +153,31 @@ export async function handleToolRequest(req: ToolRequestPayload): Promise<ToolRe
   const { requestId, tool, args, workspaces, commandTimeoutMs } = req;
 
   try {
+    if (tool === "scan_skills") {
+      const autoDiscover = args.autoDiscover !== false;
+      const customPaths = Array.isArray(args.customPaths)
+        ? args.customPaths.filter((p): p is string => typeof p === "string")
+        : [];
+      return {
+        type: "tool_response",
+        requestId,
+        ok: true,
+        result: scanSkills(autoDiscover, customPaths)
+      };
+    }
+
+    if (tool === "read_skill") {
+      const skillName = typeof args.name === "string" ? args.name : "";
+      const skillDir = typeof args.skillDir === "string" ? args.skillDir : "";
+      const relFile = typeof args.file === "string" ? args.file : "SKILL.md";
+      return {
+        type: "tool_response",
+        requestId,
+        ok: true,
+        result: readSkillFile(skillName, skillDir, relFile)
+      };
+    }
+
     if (tool === "verify_workspace") {
       const target = typeof args.path === "string" ? args.path : "";
       const real = resolveRealPathSafe(target);

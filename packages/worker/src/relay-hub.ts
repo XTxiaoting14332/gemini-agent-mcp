@@ -10,6 +10,10 @@ import type {
   ExecutionMode,
   PublicSettings,
   RiskLevel,
+  SkillsConfig,
+  SkillsIndexState,
+  SkillsState,
+  SkillSummary,
   SystemStatus,
   TodoItem,
   TodoItemStatus,
@@ -100,6 +104,8 @@ const MAX_SNAPSHOTS_PER_FILE = 5;
 const MAX_SNAPSHOTS_PER_DEVICE = 30;
 const MAX_TODO_ITEMS = 50;
 const TODO_GATE_WINDOW_MS = 15 * 60 * 1000;
+const MAX_SKILLS_CUSTOM_PATHS = 20;
+const MAX_SKILLS_INDEXED = 100;
 
 function normalizeTodoStatus(raw: unknown): TodoItemStatus {
   if (raw === "in_progress" || raw === "completed" || raw === "blocked" || raw === "pending") {
@@ -401,6 +407,15 @@ export class RelayHub extends DurableObject<Env> {
     return record;
   }
 
+  recordActivity(
+    type: ActivityRecord["type"],
+    title: string,
+    detail: string,
+    status: ActivityRecord["status"] = "info"
+  ): ActivityRecord {
+    return this.addActivity(type, title, detail, status);
+  }
+
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const upgradeHeader = request.headers.get("Upgrade");
@@ -457,7 +472,8 @@ export class RelayHub extends DurableObject<Env> {
         diffs: await this.listDiffs(50),
         commands: await this.listCommands(50),
         activities: await this.listActivities(50),
-        todoList: await this.getTodoList()
+        todoList: await this.getTodoList(),
+        skills: await this.getSkillsState()
       };
       serverSocket.send(JSON.stringify({ type: "snapshot", payload: snapshot } satisfies UiEvent));
       return new Response(null, { status: 101, webSocket: clientSocket });
@@ -523,6 +539,24 @@ export class RelayHub extends DurableObject<Env> {
 
       this.pushDeviceAssigned(ws, updated.name);
       this.addActivity("client", "Local client connected", `${updated.name} (${updated.hostname} · ${updated.platform})`, "success");
+      if (hello.skillsConfig && typeof hello.skillsConfig === "object") {
+        const curCfg = this.getSkillsConfig();
+        const hint = hello.skillsConfig;
+        const hintPaths = Array.isArray(hint.customPaths)
+          ? hint.customPaths.filter((p): p is string => typeof p === "string").map((p) => p.trim()).filter(Boolean)
+          : [];
+        const mergedPaths = Array.from(new Set([...curCfg.customPaths, ...hintPaths])).slice(0, MAX_SKILLS_CUSTOM_PATHS);
+        const nextCfg: SkillsConfig = {
+          enabled: typeof hint.enabled === "boolean" ? hint.enabled : curCfg.enabled,
+          autoDiscover: typeof hint.autoDiscover === "boolean" ? hint.autoDiscover : curCfg.autoDiscover,
+          customPaths: mergedPaths
+        };
+        this.setSetting("skills_config", JSON.stringify(nextCfg));
+        this.broadcastUi({ type: "skills_updated", payload: await this.getSkillsState() });
+      }
+      if (this.getSkillsConfig().enabled) {
+        this.ctx.waitUntil(this.rescanSkills(false).catch(() => {}));
+      }
       this.broadcastUi({ type: "status_changed", payload: await this.getStatus(deviceId) });
       return;
     }
@@ -830,6 +864,225 @@ export class RelayHub extends DurableObject<Env> {
     const updated = [...recent, now].slice(-10);
     this.setSetting("untracked_mutations", JSON.stringify(updated));
     return { allowed: true, recentMutations: updated.length };
+  }
+
+  private getSkillsConfig(): SkillsConfig {
+    const raw = this.getSetting("skills_config");
+    if (!raw) {
+      return { enabled: false, autoDiscover: true, customPaths: [] };
+    }
+    try {
+      const parsed = JSON.parse(raw) as Partial<SkillsConfig>;
+      const customPaths = Array.isArray(parsed.customPaths)
+        ? Array.from(
+            new Set(
+              parsed.customPaths
+                .filter((p): p is string => typeof p === "string")
+                .map((p) => p.trim())
+                .filter(Boolean)
+            )
+          ).slice(0, MAX_SKILLS_CUSTOM_PATHS)
+        : [];
+      return {
+        enabled: parsed.enabled === true,
+        autoDiscover: parsed.autoDiscover !== false,
+        customPaths
+      };
+    } catch {
+      return { enabled: false, autoDiscover: true, customPaths: [] };
+    }
+  }
+
+  private getSkillsIndex(): SkillsIndexState {
+    const raw = this.getSetting("skills_index");
+    if (!raw) {
+      return { skills: [], scannedRoots: [], updatedAt: null };
+    }
+    try {
+      const parsed = JSON.parse(raw) as Partial<SkillsIndexState>;
+      const skills: SkillSummary[] = Array.isArray(parsed.skills)
+        ? parsed.skills
+            .slice(0, MAX_SKILLS_INDEXED)
+            .filter((s): s is SkillSummary => Boolean(s && typeof s.name === "string" && typeof s.skillDir === "string"))
+            .map((s) => ({
+              name: s.name.trim(),
+              description: typeof s.description === "string" ? s.description.trim().slice(0, 300) : "",
+              source: typeof s.source === "string" ? s.source : "custom",
+              rootPath: typeof s.rootPath === "string" ? s.rootPath : "",
+              skillDir: s.skillDir,
+              skillFile: typeof s.skillFile === "string" ? s.skillFile : `${s.skillDir}/SKILL.md`
+            }))
+        : [];
+      const scannedRoots = Array.isArray(parsed.scannedRoots)
+        ? parsed.scannedRoots.filter((r): r is string => typeof r === "string")
+        : [];
+      return {
+        skills,
+        scannedRoots,
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : null
+      };
+    } catch {
+      return { skills: [], scannedRoots: [], updatedAt: null };
+    }
+  }
+
+  async getSkillsState(): Promise<SkillsState> {
+    return {
+      config: this.getSkillsConfig(),
+      index: this.getSkillsIndex()
+    };
+  }
+
+  async updateSkillsConfig(patch: Partial<SkillsConfig>): Promise<SkillsState> {
+    const cur = this.getSkillsConfig();
+    const customPaths = Array.isArray(patch.customPaths)
+      ? Array.from(
+          new Set(
+            patch.customPaths
+              .filter((p): p is string => typeof p === "string")
+              .map((p) => p.trim())
+              .filter(Boolean)
+          )
+        ).slice(0, MAX_SKILLS_CUSTOM_PATHS)
+      : cur.customPaths;
+
+    const nextConfig: SkillsConfig = {
+      enabled: typeof patch.enabled === "boolean" ? patch.enabled : cur.enabled,
+      autoDiscover: typeof patch.autoDiscover === "boolean" ? patch.autoDiscover : cur.autoDiscover,
+      customPaths
+    };
+    this.setSetting("skills_config", JSON.stringify(nextConfig));
+
+    if (!nextConfig.enabled) {
+      const emptyIndex: SkillsIndexState = { skills: [], scannedRoots: [], updatedAt: Date.now() };
+      this.setSetting("skills_index", JSON.stringify(emptyIndex));
+      const state: SkillsState = { config: nextConfig, index: emptyIndex };
+      this.addActivity("settings", "Agent Skills disabled", "Cleared skill index", "info");
+      this.broadcastUi({ type: "skills_updated", payload: state });
+      return state;
+    }
+
+    if (this.getActiveClientSocket()) {
+      return this.rescanSkills(false);
+    }
+
+    const state = await this.getSkillsState();
+    this.broadcastUi({ type: "skills_updated", payload: state });
+    return state;
+  }
+
+  async rescanSkills(strict = false): Promise<SkillsState> {
+    const config = this.getSkillsConfig();
+    if (!config.enabled) {
+      const emptyIndex: SkillsIndexState = { skills: [], scannedRoots: [], updatedAt: Date.now() };
+      this.setSetting("skills_index", JSON.stringify(emptyIndex));
+      const state: SkillsState = { config, index: emptyIndex };
+      this.broadcastUi({ type: "skills_updated", payload: state });
+      return state;
+    }
+
+    if (!this.getActiveClientSocket()) {
+      if (strict) {
+        throw new Error("No local client daemon is connected.");
+      }
+      return this.getSkillsState();
+    }
+
+    const res = await this.dispatchToolToClient("scan_skills", {
+      autoDiscover: config.autoDiscover,
+      customPaths: config.customPaths
+    });
+    if (!res.ok) {
+      if (strict) {
+        throw new Error(res.error ?? "Failed to scan local Agent Skills");
+      }
+      this.addActivity("tool_call", "Skills scan failed", res.error ?? "Unknown error", "error");
+      return this.getSkillsState();
+    }
+
+    const rawResult = (res.result && typeof res.result === "object" ? res.result : {}) as {
+      skills?: unknown[];
+      scannedRoots?: unknown[];
+    };
+    const skills: SkillSummary[] = Array.isArray(rawResult.skills)
+      ? rawResult.skills
+          .slice(0, MAX_SKILLS_INDEXED)
+          .filter(
+            (s): s is Record<string, unknown> =>
+              Boolean(s && typeof s === "object" && typeof (s as Record<string, unknown>).name === "string" && typeof (s as Record<string, unknown>).skillDir === "string")
+          )
+          .map((s) => ({
+            name: String(s.name).trim(),
+            description: typeof s.description === "string" ? s.description.trim().slice(0, 300) : "",
+            source: typeof s.source === "string" ? s.source : "custom",
+            rootPath: typeof s.rootPath === "string" ? s.rootPath : "",
+            skillDir: String(s.skillDir),
+            skillFile: typeof s.skillFile === "string" ? s.skillFile : `${String(s.skillDir)}/SKILL.md`
+          }))
+      : [];
+    const scannedRoots = Array.isArray(rawResult.scannedRoots)
+      ? rawResult.scannedRoots.filter((r): r is string => typeof r === "string")
+      : [];
+
+    const nextIndex: SkillsIndexState = {
+      skills,
+      scannedRoots,
+      updatedAt: Date.now()
+    };
+    this.setSetting("skills_index", JSON.stringify(nextIndex));
+    const state: SkillsState = { config, index: nextIndex };
+    this.broadcastUi({ type: "skills_updated", payload: state });
+    this.addActivity(
+      "settings",
+      `Agent Skills indexed (${skills.length})`,
+      scannedRoots.length > 0 ? scannedRoots.join(", ").slice(0, 160) : "No skill directories found",
+      "info"
+    );
+    return state;
+  }
+
+  async readSkill(name: string, file?: string): Promise<unknown> {
+    const config = this.getSkillsConfig();
+    if (!config.enabled) {
+      throw new Error(
+        "Agent Skills support is disabled on this device. Enable it in the WebUI Workspaces tab or pass --skills to the client."
+      );
+    }
+
+    const needle = name.trim();
+    if (!needle) {
+      throw new Error("Missing required parameter: name");
+    }
+
+    let index = this.getSkillsIndex();
+    let matched =
+      index.skills.find((s) => s.name === needle) ??
+      index.skills.find((s) => s.name.toLowerCase() === needle.toLowerCase());
+
+    if (!matched && index.updatedAt === null && this.getActiveClientSocket()) {
+      const refreshed = await this.rescanSkills(false);
+      index = refreshed.index;
+      matched =
+        index.skills.find((s) => s.name === needle) ??
+        index.skills.find((s) => s.name.toLowerCase() === needle.toLowerCase());
+    }
+
+    if (!matched) {
+      throw new Error(`Skill '${needle}' not found. Call list_skills to see available skills.`);
+    }
+
+    const relFile = typeof file === "string" && file.trim() ? file.trim() : "SKILL.md";
+    const res = await this.dispatchToolToClient("read_skill", {
+      name: matched.name,
+      skillDir: matched.skillDir,
+      file: relFile
+    });
+    if (!res.ok) {
+      this.addActivity("tool_call", `Failed to read skill: ${matched.name}`, res.error ?? "Unknown error", "error");
+      throw new Error(res.error ?? `Failed to read skill '${matched.name}'`);
+    }
+    this.addActivity("tool_call", `Read skill: ${matched.name}`, relFile, "info");
+    return res.result;
   }
 
   async disconnectAllSockets(): Promise<void> {

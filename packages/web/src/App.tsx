@@ -22,6 +22,7 @@ import type {
   ExecutionMode,
   GlobalSettings,
   PublicSettings,
+  SkillsState,
   SystemStatus,
   TodoListState,
   UiEvent,
@@ -39,6 +40,13 @@ import { useI18n } from "./i18n.js";
 import { useTheme } from "./theme.js";
 
 type TabId = "overview" | "diffs" | "commands" | "workspaces" | "settings";
+
+function emptySkills(): SkillsState {
+  return {
+    config: { enabled: false, autoDiscover: true, customPaths: [] },
+    index: { skills: [], scannedRoots: [], updatedAt: null }
+  };
+}
 
 function emptyStatus(deviceId: string): SystemStatus {
   return {
@@ -78,6 +86,7 @@ export default function App() {
   const [commands, setCommands] = useState<CommandRecord[]>([]);
   const [activities, setActivities] = useState<ActivityRecord[]>([]);
   const [todoList, setTodoList] = useState<TodoListState>({ title: "", items: [], updatedAt: null });
+  const [skills, setSkills] = useState<SkillsState>(() => emptySkills());
 
   const wsRef = useRef<WebSocket | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -117,16 +126,18 @@ export default function App() {
       setCommands([]);
       setActivities([]);
       setTodoList({ title: "", items: [], updatedAt: null });
+      setSkills(emptySkills());
       return;
     }
-    const [st, cfg, ws, df, cmd, act, td] = await Promise.all([
+    const [st, cfg, ws, df, cmd, act, td, sk] = await Promise.all([
       api.getStatus(devId),
       api.getSettings(devId, false),
       api.listWorkspaces(devId),
       api.listDiffs(devId, 100),
       api.listCommands(devId, 100),
       api.listActivities(devId, 100),
-      api.getTodoList(devId)
+      api.getTodoList(devId),
+      api.getSkills(devId)
     ]);
     setStatus(st);
     setSettings((prev) =>
@@ -139,6 +150,7 @@ export default function App() {
     setCommands(cmd.commands);
     setActivities(act.activities);
     setTodoList(td.todoList);
+    setSkills(sk);
   }, []);
 
   useEffect(() => {
@@ -204,6 +216,7 @@ export default function App() {
             commands: CommandRecord[];
             activities: ActivityRecord[];
             todoList?: TodoListState;
+            skills?: SkillsState;
           };
           setStatus(snap.status);
           setWorkspaces(snap.workspaces);
@@ -211,6 +224,7 @@ export default function App() {
           setCommands(snap.commands);
           setActivities(snap.activities);
           if (snap.todoList) setTodoList(snap.todoList);
+          if (snap.skills) setSkills(snap.skills);
         } else if (parsed.type === "status_changed") {
           setStatus(parsed.payload as SystemStatus);
           loadGlobal().catch(() => {});
@@ -233,6 +247,8 @@ export default function App() {
           setActivities((prev) => [item, ...prev].slice(0, 100));
         } else if (parsed.type === "todo_updated") {
           setTodoList(parsed.payload as TodoListState);
+        } else if (parsed.type === "skills_updated") {
+          setSkills(parsed.payload as SkillsState);
         } else if (parsed.type === "settings_updated") {
           const incoming = parsed.payload as PublicSettings;
           setSettings((prev) =>
@@ -637,7 +653,9 @@ export default function App() {
               <WorkspacesTab
                 deviceId={effectiveDeviceId}
                 workspaces={workspaces}
+                skills={skills}
                 clientOnline={status.online}
+                onSkillsUpdated={setSkills}
                 onRefresh={() => loadDeviceData(effectiveDeviceId)}
               />
             ) : (

@@ -25,6 +25,7 @@ type Options struct {
 	Name                 string
 	ConfigPath           string
 	SaveConnectionFields bool
+	SkillsConfig         *protocol.SkillsConfigHint
 }
 
 type Client struct {
@@ -87,14 +88,17 @@ func (c *Client) persistAssigned(assigned protocol.DeviceAssignedPayload) {
 	}
 
 	next := config.ClientConfig{
-		ServerURL:         serverURL,
-		ClientToken:       clientToken,
-		DeviceID:          assigned.DeviceID,
-		DeviceName:        assigned.DeviceName,
-		McpURL:            assigned.McpURL,
-		GatewayToken:      assigned.GatewayToken,
-		GatewayHeaderName: assigned.GatewayHeaderName,
-		UpdatedAt:         time.Now().UTC().Format(time.RFC3339),
+		ServerURL:          serverURL,
+		ClientToken:        clientToken,
+		DeviceID:           assigned.DeviceID,
+		DeviceName:         assigned.DeviceName,
+		McpURL:             assigned.McpURL,
+		GatewayToken:       assigned.GatewayToken,
+		GatewayHeaderName:  assigned.GatewayHeaderName,
+		EnableSkills:       existing.EnableSkills,
+		AutoDiscoverSkills: existing.AutoDiscoverSkills,
+		SkillsDirs:         existing.SkillsDirs,
+		UpdatedAt:          time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := config.SaveConfig(c.opts.ConfigPath, next); err != nil {
 		fmt.Fprintf(os.Stderr, "[gemini-mcp] Warning: failed to persist config: %v\n", err)
@@ -144,14 +148,15 @@ func (c *Client) Run(ctx context.Context) {
 
 		hostname, _ := os.Hostname()
 		hello := protocol.ClientHelloPayload{
-			Type:        "client_hello",
-			DeviceID:    c.opts.DeviceID,
-			Name:        c.opts.Name,
-			Hostname:    hostname,
-			Platform:    runtime.GOOS,
-			Arch:        runtime.GOARCH,
-			NodeVersion: runtime.Version(),
-			PID:         os.Getpid(),
+			Type:         "client_hello",
+			DeviceID:     c.opts.DeviceID,
+			Name:         c.opts.Name,
+			Hostname:     hostname,
+			Platform:     runtime.GOOS,
+			Arch:         runtime.GOARCH,
+			NodeVersion:  runtime.Version(),
+			PID:          os.Getpid(),
+			SkillsConfig: c.opts.SkillsConfig,
 		}
 		if err := c.writeJSON(conn, hello); err != nil {
 			_ = conn.Close()

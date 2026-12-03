@@ -213,6 +213,29 @@ async function handleDeviceScopedApi(
     return Response.json({ todoList: await hub.manageTodoList({ action: "clear" }) });
   }
 
+  if (subPath === "/skills" && request.method === "GET") {
+    return Response.json(await hub.getSkillsState());
+  }
+
+  if (subPath === "/skills" && request.method === "PATCH") {
+    const body = (await request.json()) as {
+      enabled?: boolean;
+      autoDiscover?: boolean;
+      customPaths?: string[];
+    };
+    return Response.json(await hub.updateSkillsConfig(body));
+  }
+
+  if (subPath === "/skills/rescan" && request.method === "POST") {
+    try {
+      return Response.json(await hub.rescanSkills(true));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to rescan skills";
+      const status = msg.includes("No local client") ? 503 : 400;
+      return Response.json({ error: msg }, { status });
+    }
+  }
+
   return Response.json({ error: "Not Found" }, { status: 404 });
 }
 

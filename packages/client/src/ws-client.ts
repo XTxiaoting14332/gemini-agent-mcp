@@ -3,6 +3,7 @@ import WebSocket from "ws";
 import type {
   ClientHelloPayload,
   DeviceAssignedPayload,
+  SkillsConfig,
   ToolRequestPayload,
   WsServerToClientMessage
 } from "@gemini-mcp/shared";
@@ -16,6 +17,7 @@ export interface RelayClientOptions {
   name: string;
   configPath: string;
   saveConnectionFields: boolean;
+  skillsConfig?: Partial<SkillsConfig>;
 }
 
 export class RelayWsClient {
@@ -84,6 +86,9 @@ export class RelayWsClient {
       mcpUrl: assigned.mcpUrl,
       gatewayToken: assigned.gatewayToken,
       gatewayHeaderName: assigned.gatewayHeaderName,
+      ...(existing.enableSkills !== undefined ? { enableSkills: existing.enableSkills } : {}),
+      ...(existing.autoDiscoverSkills !== undefined ? { autoDiscoverSkills: existing.autoDiscoverSkills } : {}),
+      ...(existing.skillsDirs !== undefined ? { skillsDirs: existing.skillsDirs } : {}),
       updatedAt: new Date().toISOString()
     };
     saveConfigFile(this.options.configPath, nextConfig);
@@ -119,7 +124,8 @@ export class RelayWsClient {
         platform: process.platform,
         arch: process.arch,
         nodeVersion: process.version,
-        pid: process.pid
+        pid: process.pid,
+        ...(this.options.skillsConfig ? { skillsConfig: this.options.skillsConfig } : {})
       };
       ws.send(JSON.stringify(hello));
 

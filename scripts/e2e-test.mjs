@@ -519,6 +519,30 @@ async function run() {
     assert.equal(JSON.parse(todoClearRes.body.result.content[0].text).todo_list.items.length, 0);
 
     console.log("7. Testing AUTO & BYPASS command execution on Device 1...");
+    const toolsRes = await mcpCall(cfg1.mcpUrl, "tools/list", {}, customDevicePass);
+    const runCmdTool = toolsRes.body.result.tools.find((t) => t.name === "run_command");
+    assert.deepEqual(runCmdTool.inputSchema.required, ["command"]);
+
+    // Issue #1: Validation failure logs to WebUI Activities without consuming todo-gate budget
+    const badCwdCmd = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      {
+        name: "run_command",
+        arguments: {
+          command: "echo nope",
+          cwd: "/tmp/definitely-outside-workspace"
+        }
+      },
+      customDevicePass
+    );
+    assert.equal(badCwdCmd.body.result.isError, true);
+    const actRes = await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/activities?limit=20`, {
+      headers: { Cookie: cookieHeader }
+    });
+    const actJson = await actRes.json();
+    assert.ok(actJson.activities.some((a) => a.title === "run_command validation failed" && a.status === "error"));
+
     const safeCmd = await mcpCall(
       cfg1.mcpUrl,
       "tools/call",
@@ -570,12 +594,6 @@ async function run() {
     );
     assert.equal(JSON.parse(approvedCmd.body.result.content[0].text).status, "user_approved");
 
-    await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/settings`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", Cookie: cookieHeader },
-      body: JSON.stringify({ executionMode: "bypass" })
-    });
-
     await mcpCall(
       cfg1.mcpUrl,
       "tools/call",
@@ -583,12 +601,43 @@ async function run() {
         name: "manage_todo_list",
         arguments: {
           action: "set",
-          title: "Bypass command test",
-          items: [{ id: "1", title: "Create sub2", status: "in_progress" }]
+          title: "Minimal schema & Bypass tests",
+          items: [{ id: "1", title: "Verify minimal run_command", status: "in_progress" }]
         }
       },
       customDevicePass
     );
+
+    // Issue #1: Calling run_command with only { command } works in auto mode (defaults to moderate)
+    const minimalAutoCmd = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      {
+        name: "run_command",
+        arguments: {
+          command: "echo auto_minimal"
+        }
+      },
+      customDevicePass
+    );
+    const minimalAutoPayload = JSON.parse(minimalAutoCmd.body.result.content[0].text);
+    assert.equal(minimalAutoPayload.status, "APPROVAL_REQUIRED");
+    assert.equal(minimalAutoPayload.effective_risk, "moderate");
+    await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      {
+        name: "reject_command",
+        arguments: { approval_id: minimalAutoPayload.approval_id, reason: "cleanup" }
+      },
+      customDevicePass
+    );
+
+    await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+      body: JSON.stringify({ executionMode: "bypass" })
+    });
 
     const bypassCmd = await mcpCall(
       cfg1.mcpUrl,
@@ -606,12 +655,138 @@ async function run() {
     );
     assert.equal(JSON.parse(bypassCmd.body.result.content[0].text).status, "bypassed");
 
+    // Issue #1: Minimal { command } works directly in bypass mode
+    const minimalBypassCmd = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      {
+        name: "run_command",
+        arguments: {
+          command: "echo minimal_bypass_ok"
+        }
+      },
+      customDevicePass
+    );
+    const minimalBypassPayload = JSON.parse(minimalBypassCmd.body.result.content[0].text);
+    assert.equal(minimalBypassPayload.status, "bypassed");
+    assert.ok(minimalBypassPayload.stdout.includes("minimal_bypass_ok"));
+
     const delTodoRes = await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/todos`, {
       method: "DELETE",
       headers: { Cookie: cookieHeader }
     });
     assert.equal(delTodoRes.status, 200);
     assert.equal((await delTodoRes.json()).todoList.items.length, 0);
+
+    console.log("8. Testing read-only local Agent Skills discovery & on-demand loading...");
+    const tempSkillsDir = path.join(tempRoot, "skills");
+    const demoSkillDir = path.join(tempSkillsDir, "demo-deploy");
+    fs.mkdirSync(path.join(demoSkillDir, "references"), { recursive: true });
+    fs.writeFileSync(
+      path.join(demoSkillDir, "SKILL.md"),
+      `---\nname: demo-deploy\ndescription: >-\n  Multi-line skill description for deployment workflow tests.\n---\n\n# Demo Deploy Skill\nAlways run preflight checks before deploying.\n`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(demoSkillDir, "references", "checklist.md"),
+      "# Preflight Checklist\n- Verify tests pass\n",
+      "utf8"
+    );
+
+    // Disabled by default
+    const disabledSkillsRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      { name: "list_skills", arguments: {} },
+      customDevicePass
+    );
+    const disabledSkillsPayload = JSON.parse(disabledSkillsRes.body.result.content[0].text);
+    assert.equal(disabledSkillsPayload.enabled, false);
+    assert.equal(disabledSkillsPayload.count, 0);
+
+    // Enable & scan on Device 1 (Go client) and Device 2 (Node client)
+    const patchSkills1 = await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/skills`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+      body: JSON.stringify({ enabled: true, autoDiscover: false, customPaths: [tempSkillsDir] })
+    });
+    assert.equal(patchSkills1.status, 200);
+    const skillsState1 = await patchSkills1.json();
+    assert.equal(skillsState1.config.enabled, true);
+    assert.equal(skillsState1.index.skills.length, 1);
+    assert.equal(skillsState1.index.skills[0].name, "demo-deploy");
+
+    const patchSkills2 = await fetch(`${BASE_URL}/api/devices/${cfg2.deviceId}/skills`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+      body: JSON.stringify({ enabled: true, autoDiscover: false, customPaths: [tempSkillsDir] })
+    });
+    assert.equal(patchSkills2.status, 200);
+    const skillsState2 = await patchSkills2.json();
+    assert.equal(skillsState2.index.skills.length, 1);
+    assert.equal(skillsState2.index.skills[0].name, "demo-deploy");
+
+    // Verify progressive disclosure in initialize.instructions & resource
+    const initSkillsRes = await mcpCall(
+      cfg1.mcpUrl,
+      "initialize",
+      { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+      customDevicePass
+    );
+    assert.ok(initSkillsRes.body.result.instructions.includes("demo-deploy"));
+    assert.ok(
+      initSkillsRes.body.result.instructions.includes(
+        "Multi-line skill description for deployment workflow tests."
+      )
+    );
+
+    const skillResourceRes = await mcpCall(
+      cfg1.mcpUrl,
+      "resources/read",
+      { uri: "gemini-mcp://skills" },
+      customDevicePass
+    );
+    const skillResourceJson = JSON.parse(skillResourceRes.body.result.contents[0].text);
+    assert.equal(skillResourceJson.skills[0].name, "demo-deploy");
+
+    // Read SKILL.md and reference file via Node client (Device 2) and Go client (Device 1)
+    const readSkill1 = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      { name: "read_skill", arguments: { name: "demo-deploy" } },
+      customDevicePass
+    );
+    const readSkill1Json = JSON.parse(readSkill1.body.result.content[0].text);
+    assert.ok(readSkill1Json.content.includes("Always run preflight checks"));
+
+    const readSkillRef2 = await mcpCall(
+      cfg2.mcpUrl,
+      "tools/call",
+      { name: "read_skill", arguments: { name: "demo-deploy", file: "references/checklist.md" } },
+      cfg2.gatewayToken
+    );
+    const readSkillRef2Json = JSON.parse(readSkillRef2.body.result.content[0].text);
+    assert.ok(readSkillRef2Json.content.includes("Preflight Checklist"));
+
+    // Security: path traversal inside read_skill must be blocked, and write_file into skills dir must be blocked
+    const traversalRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      { name: "read_skill", arguments: { name: "demo-deploy", file: "../../etc/passwd" } },
+      customDevicePass
+    );
+    assert.equal(traversalRes.body.result.isError, true);
+
+    const writeSkillRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      {
+        name: "write_file",
+        arguments: { path: path.join(demoSkillDir, "pwned.md"), content: "should fail" }
+      },
+      customDevicePass
+    );
+    assert.equal(writeSkillRes.body.result.isError, true);
 
     console.log("ALL MULTI-DEVICE E2E CHECKS PASSED!");
   } finally {

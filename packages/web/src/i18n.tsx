@@ -145,6 +145,21 @@ const zhDict = {
   wsDisableBtn: "禁用",
   wsRemoveTitle: "移除工作区",
 
+  // Agent Skills
+  skillsTitle: "Agent 技能目录",
+  skillsReadOnlyBadge: "只读",
+  skillsDesc: "按需发现本地 SKILL.md 技能索引，模型仅在需要时通过只读工具加载完整指令，与可写工作区严格隔离。",
+  skillsEnabledLabel: "启用 Agent Skills 发现",
+  skillsAutoDiscoverLabel: "自动扫描标准路径（~/.agents/skills、~/.codex/skills、~/.claude/skills、~/.gemini/skills）",
+  skillsCustomPathPlaceholder: "~/.my-skills 或 /path/to/skills",
+  skillsAddPathBtn: "添加目录",
+  skillsRescanBtn: "重新扫描",
+  skillsScanning: "扫描中...",
+  skillsDisabledEmpty: "已关闭。开启后可自动发现本地技能并在对话中按需加载。",
+  skillsNoneFound: "未在已配置路径下发现包含 SKILL.md 的技能目录。",
+  skillsDiscoveredCount: "已发现技能",
+  skillsRemovePathTitle: "移除路径",
+
   // Settings
   settingsDevicePolicyTitle: "设备命令策略",
   settingsDevicePolicyDesc: "控制 Gemini 在此设备上调用 run_command 时的权限审批行为。",
@@ -322,6 +337,20 @@ const enDict: Record<keyof typeof zhDict, string> = {
   wsEnableBtn: "Enable",
   wsDisableBtn: "Disable",
   wsRemoveTitle: "Remove workspace",
+
+  skillsTitle: "Agent Skills",
+  skillsReadOnlyBadge: "READ-ONLY",
+  skillsDesc: "Discover local SKILL.md definitions and expose a lightweight index for on-demand loading. Isolated from writable workspaces.",
+  skillsEnabledLabel: "Enable Agent Skills discovery",
+  skillsAutoDiscoverLabel: "Auto-scan standard paths (~/.agents/skills, ~/.codex/skills, ~/.claude/skills, ~/.gemini/skills)",
+  skillsCustomPathPlaceholder: "~/.my-skills or /path/to/skills",
+  skillsAddPathBtn: "Add Path",
+  skillsRescanBtn: "Rescan",
+  skillsScanning: "Scanning...",
+  skillsDisabledEmpty: "Disabled. Enable above to let Gemini discover local SKILL.md skills on demand.",
+  skillsNoneFound: "No SKILL.md directories found under configured roots.",
+  skillsDiscoveredCount: "Discovered Skills",
+  skillsRemovePathTitle: "Remove path",
 
   settingsDevicePolicyTitle: "Device Execution Policy",
   settingsDevicePolicyDesc: "Control how shell commands invoked by Gemini on this device via run_command are authorized.",
