@@ -206,12 +206,19 @@ async function run() {
     assert.equal(prmRes.status, 200);
     const prm = await prmRes.json();
     assert.equal(prm.resource, cfg1.mcpUrl);
+    assert.equal(prm.authorization_servers[0], `${BASE_URL}/oauth/d/${cfg1.deviceId}`);
 
-    const asRes = await fetch(`${prm.authorization_servers[0]}/.well-known/oauth-authorization-server`);
+    const asRes = await fetch(`${BASE_URL}/.well-known/oauth-authorization-server/oauth/d/${cfg1.deviceId}`);
     assert.equal(asRes.status, 200);
     const asMeta = await asRes.json();
-    assert.ok(asMeta.authorization_endpoint);
-    assert.ok(asMeta.token_endpoint);
+    assert.equal(asMeta.issuer, `${BASE_URL}/oauth/d/${cfg1.deviceId}`);
+    assert.equal(asMeta.authorization_endpoint, `${BASE_URL}/oauth/d/${cfg1.deviceId}/authorize`);
+    assert.equal(asMeta.token_endpoint, `${BASE_URL}/oauth/d/${cfg1.deviceId}/token`);
+    assert.equal(asMeta.registration_endpoint, `${BASE_URL}/oauth/d/${cfg1.deviceId}/register`);
+
+    const directAsRes = await fetch(`${prm.authorization_servers[0]}/.well-known/oauth-authorization-server`);
+    assert.equal(directAsRes.status, 200);
+    assert.equal((await directAsRes.json()).issuer, `${BASE_URL}/oauth/d/${cfg1.deviceId}`);
 
     const verifier = crypto.randomBytes(32).toString("base64url");
     const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
@@ -287,6 +294,52 @@ async function run() {
     const oauthCross = await mcpCall(cfg2.mcpUrl, "initialize", {}, tokenJson.access_token);
     assert.equal(oauthCross.status, 401);
 
+    // Multi-device admin-scoped OAuth authorization (prevents token overwrite on host-cached clients)
+    const adminVerifier = crypto.randomBytes(32).toString("base64url");
+    const adminChallenge = crypto.createHash("sha256").update(adminVerifier).digest("base64url");
+    const adminForm = new FormData();
+    adminForm.set("decision", "allow");
+    adminForm.set("client_id", "dcr_multi_device_client");
+    adminForm.set("redirect_uri", redirectUri);
+    adminForm.set("state", "multi");
+    adminForm.set("code_challenge", adminChallenge);
+    adminForm.set("code_challenge_method", "S256");
+    adminForm.set("resource", cfg1.mcpUrl);
+    adminForm.set("device_id", cfg1.deviceId);
+    adminForm.set("scope_mode", "all");
+    adminForm.set("password", ADMIN_PASSWORD);
+
+    const adminAuthPost = await fetch(asMeta.authorization_endpoint, {
+      method: "POST",
+      body: adminForm,
+      redirect: "manual"
+    });
+    assert.equal(adminAuthPost.status, 302);
+    const adminCode = new URL(adminAuthPost.headers.get("location")).searchParams.get("code");
+    const adminTokenRes = await fetch(asMeta.token_endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: adminCode,
+        redirect_uri: redirectUri,
+        client_id: "dcr_multi_device_client",
+        code_verifier: adminVerifier
+      })
+    });
+    assert.equal(adminTokenRes.status, 200);
+    const adminTokenJson = await adminTokenRes.json();
+    assert.ok(adminTokenJson.access_token.startsWith("gmcp_oauth_"));
+
+    assert.equal(
+      (await mcpCall(cfg1.mcpUrl, "initialize", { protocolVersion: "2025-11-25" }, adminTokenJson.access_token)).status,
+      200
+    );
+    assert.equal(
+      (await mcpCall(cfg2.mcpUrl, "initialize", { protocolVersion: "2025-11-25" }, adminTokenJson.access_token)).status,
+      200
+    );
+
     console.log("5. Testing WebUI admin password change...");
     const chgPwRes = await fetch(`${BASE_URL}/api/auth/change-password`, {
       method: "POST",
@@ -297,11 +350,19 @@ async function run() {
     const oldCookie = cookieHeader;
     cookieHeader = chgPwRes.headers.get("set-cookie").split(";")[0];
 
-    // Old session cookie should be invalidated after password change
+    // Old session cookie & admin-scoped OAuth token should be invalidated after password change
     const oldSessionCheck = await fetch(`${BASE_URL}/api/devices`, {
       headers: { Cookie: oldCookie }
     });
     assert.equal(oldSessionCheck.status, 401);
+    assert.equal(
+      (await mcpCall(cfg1.mcpUrl, "initialize", {}, adminTokenJson.access_token)).status,
+      401
+    );
+    assert.equal(
+      (await mcpCall(cfg2.mcpUrl, "initialize", {}, adminTokenJson.access_token)).status,
+      401
+    );
 
     // Login with new password succeeds
     const relogin = await fetch(`${BASE_URL}/api/auth/login`, {

@@ -158,7 +158,9 @@ gemini-mcp init --url https://your-gateway.example.com --token <CLIENT_TOKEN> --
 2. 展开 **其他设置**（可直接填入 Web 控制台 **Overview** 页面显示的参数，或留空走动态客户端注册）：
    - **客户端 ID（OAuth 客户端 ID）：** `<deviceId>`
    - **客户端密钥（OAuth 客户端密钥）：** `<DEVICE_GATEWAY_TOKEN>`（服务端下发的设备密码）
-3. 点击 **下一步** 后，在跳转出的网关授权页输入设备密码或管理员密码点击 **Authorize** 即可完成关联。
+3. 点击 **下一步** 后，在跳转出的网关授权页输入设备密码或管理员密码点击 **同意授权** 即可完成关联。
+
+> **多设备接入提示：** 每个 `/mcp/<deviceId>` 端点均提供独立的 OAuth issuer（`/oauth/d/<deviceId>`）。若所使用的客户端（如 Gemini Web / App）按同一域名缓存 OAuth Token，在多台设备接入同一域名时，请在授权页使用**管理员密码**（或保持 WebUI 管理员已登录状态）并勾选 **「允许此授权访问当前网关下的所有设备」**，即可避免多设备 OAuth Token 互相覆盖（若填写单设备 `<DEVICE_GATEWAY_TOKEN>`，仍保持严格的纯单设备访问隔离）。
 
 ### Gemini CLI / 支持自定义请求头的客户端
 

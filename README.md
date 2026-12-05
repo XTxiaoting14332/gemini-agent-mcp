@@ -160,6 +160,8 @@ In Gemini Web under custom MCP server connections (**Connect to MCP server**), t
    - **Client Secret (`OAuth Client Secret`):** `<DEVICE_GATEWAY_TOKEN>`
 3. Click **Next** and approve access on the gateway authorization page using your device password (`<DEVICE_GATEWAY_TOKEN>`) or WebUI admin password.
 
+> **Multi-device tip:** Each `/mcp/<deviceId>` endpoint advertises its own OAuth issuer (`/oauth/d/<deviceId>`). For clients that cache OAuth tokens per hostname (such as Gemini Web / App) across multiple devices on the same domain, authorize using your **WebUI admin password** (or active WebUI admin session) with **"Authorize all devices on this gateway"** checked so one OAuth token works across all devices (single-device `<DEVICE_GATEWAY_TOKEN>` passwords remain strictly isolated to that device).
+
 ### Gemini CLI / Gateway clients
 
 Clients that support custom HTTP headers can connect directly using static Bearer or gateway headers:

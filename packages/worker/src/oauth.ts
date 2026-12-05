@@ -91,6 +91,8 @@ export async function digestPrefix(secret: string): Promise<string> {
 interface OAuthCodePayload {
   kind: "code";
   deviceId: string;
+  scopeMode?: "single" | "all";
+  pwVersion?: number;
   clientId: string;
   redirectUri: string;
   codeChallenge: string;
@@ -103,6 +105,8 @@ interface OAuthCodePayload {
 interface OAuthTokenPayload {
   kind: "access" | "refresh";
   deviceId: string;
+  scopeMode?: "single" | "all";
+  pwVersion?: number;
   clientId: string;
   gwDigest: string;
   exp: number;
@@ -112,7 +116,8 @@ export async function verifyOAuthAccessToken(
   token: string,
   expectedDeviceId: string,
   currentGatewayToken: string,
-  env: Env
+  env: Env,
+  currentAdminPwVersion?: number
 ): Promise<boolean> {
   if (!token.startsWith("gmcp_oauth_")) {
     return false;
@@ -124,6 +129,13 @@ export async function verifyOAuthAccessToken(
   }
   if (payload.exp <= Math.floor(Date.now() / 1000)) {
     return false;
+  }
+  if (payload.scopeMode === "all") {
+    return (
+      typeof payload.pwVersion === "number" &&
+      typeof currentAdminPwVersion === "number" &&
+      payload.pwVersion === currentAdminPwVersion
+    );
   }
   if (payload.deviceId !== expectedDeviceId) {
     return false;
@@ -210,6 +222,7 @@ function isAllowedRedirectUri(raw: string, allowedHostsRaw?: string): boolean {
 }
 
 function renderConsentPage(params: {
+  formAction: string;
   clientId: string;
   redirectUri: string;
   state: string;
@@ -219,6 +232,7 @@ function renderConsentPage(params: {
   devices: Array<{ deviceId: string; name: string; online: boolean }>;
   selectedDeviceId: string;
   hasAdminSession: boolean;
+  allowAllChecked: boolean;
   isZh: boolean;
   error?: string;
 }): string {
@@ -354,6 +368,22 @@ function renderConsentPage(params: {
       margin-bottom: 16px;
     }
     .actions { display: flex; flex-direction: row-reverse; gap: 10px; }
+    .scope-check {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      margin: -4px 0 16px;
+      font-size: 12px;
+      color: var(--fg-label);
+      font-weight: 400;
+      line-height: 1.45;
+      cursor: pointer;
+    }
+    .scope-check input[type="checkbox"] {
+      margin: 2px 0 0;
+      accent-color: var(--btn-bg);
+      flex-shrink: 0;
+    }
     button {
       flex: 1;
       height: 40px;
@@ -391,7 +421,7 @@ function renderConsentPage(params: {
 
     ${params.error ? `<div class="error">${escapeHtml(params.error)}</div>` : ""}
 
-    <form method="POST" action="/oauth/authorize">
+    <form method="POST" action="${escapeHtml(params.formAction)}">
       <input type="hidden" name="client_id" value="${escapeHtml(params.clientId)}" />
       <input type="hidden" name="redirect_uri" value="${escapeHtml(params.redirectUri)}" />
       <input type="hidden" name="state" value="${escapeHtml(params.state)}" />
@@ -401,6 +431,15 @@ function renderConsentPage(params: {
 
       <label for="device_id">${zh ? "授权目标设备" : "Target Device"}</label>
       <select id="device_id" name="device_id">${deviceOptions}</select>
+
+      <label class="scope-check">
+        <input type="checkbox" name="scope_mode" value="all" ${params.allowAllChecked ? "checked" : ""} />
+        <span>${
+          zh
+            ? "允许此授权访问当前网关下的所有设备（避免 Gemini 等客户端按域名覆盖多设备 OAuth Token；仅在使用管理员密码或 WebUI 管理员会话时生效）"
+            : "Authorize all devices on this gateway (prevents host-level OAuth token overwrite across multiple devices; applies with admin password or WebUI admin session)"
+        }</span>
+      </label>
 
       ${
         params.hasAdminSession
@@ -437,10 +476,14 @@ export async function handleOAuthAndMetadata(
   ) {
     const suffix = path.slice("/.well-known/oauth-protected-resource".length);
     const resource = suffix && suffix !== "/" ? `${origin}${suffix}` : `${origin}/mcp`;
+    const mcpDeviceMatch = suffix.match(/^\/mcp\/([a-zA-Z0-9_-]{3,64})\/?$/);
+    const authorizationServer = mcpDeviceMatch?.[1]
+      ? `${origin}/oauth/d/${encodeURIComponent(mcpDeviceMatch[1])}`
+      : origin;
     return Response.json(
       {
         resource,
-        authorization_servers: [origin],
+        authorization_servers: [authorizationServer],
         bearer_methods_supported: ["header"],
         scopes_supported: ["mcp:tools", "mcp:resources"]
       },
@@ -448,20 +491,34 @@ export async function handleOAuthAndMetadata(
     );
   }
 
-  // RFC 8414 Authorization Server Metadata & OpenID Configuration
-  if (
-    request.method === "GET" &&
-    (path === "/.well-known/oauth-authorization-server" ||
-      path.startsWith("/.well-known/oauth-authorization-server/") ||
-      path === "/.well-known/openid-configuration" ||
-      path.startsWith("/.well-known/openid-configuration/"))
-  ) {
+  // RFC 8414 Authorization Server Metadata & OpenID Configuration (root, path-suffixed, or per-device)
+  const wellKnownAuthMatch =
+    path.match(/^\/oauth\/d\/([a-zA-Z0-9_-]{3,64})\/\.well-known\/(?:oauth-authorization-server|openid-configuration)(?:\/.*)?$/) ??
+    path.match(/^\/\.well-known\/(?:oauth-authorization-server|openid-configuration)(?:\/(.*))?$/);
+  if (request.method === "GET" && wellKnownAuthMatch) {
+    let scopedDeviceId: string | null = null;
+    if (path.startsWith("/oauth/d/")) {
+      scopedDeviceId = wellKnownAuthMatch[1] ?? null;
+    } else if (wellKnownAuthMatch[1]) {
+      const sub = `/${wellKnownAuthMatch[1]}`;
+      const devFromSub =
+        sub.match(/^\/oauth\/d\/([a-zA-Z0-9_-]{3,64})(?:\/|$)/)?.[1] ??
+        sub.match(/^\/mcp\/([a-zA-Z0-9_-]{3,64})(?:\/|$)/)?.[1] ??
+        null;
+      scopedDeviceId = devFromSub;
+    }
+    const issuerBase = scopedDeviceId
+      ? `${origin}/oauth/d/${encodeURIComponent(scopedDeviceId)}`
+      : origin;
+    const oauthBase = scopedDeviceId
+      ? `${origin}/oauth/d/${encodeURIComponent(scopedDeviceId)}`
+      : `${origin}/oauth`;
     return Response.json(
       {
-        issuer: origin,
-        authorization_endpoint: `${origin}/oauth/authorize`,
-        token_endpoint: `${origin}/oauth/token`,
-        registration_endpoint: `${origin}/oauth/register`,
+        issuer: issuerBase,
+        authorization_endpoint: `${oauthBase}/authorize`,
+        token_endpoint: `${oauthBase}/token`,
+        registration_endpoint: `${oauthBase}/register`,
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code", "refresh_token", "client_credentials"],
         token_endpoint_auth_methods_supported: [
@@ -476,8 +533,20 @@ export async function handleOAuthAndMetadata(
     );
   }
 
+  const perDeviceOAuthMatch = path.match(/^\/oauth\/d\/([a-zA-Z0-9_-]{3,64})\/(register|authorize|token)$/);
+  const pathDeviceId = perDeviceOAuthMatch?.[1] ?? null;
+  const oauthAction = perDeviceOAuthMatch?.[2]
+    ? perDeviceOAuthMatch[2]
+    : path === "/oauth/register"
+      ? "register"
+      : path === "/oauth/authorize"
+        ? "authorize"
+        : path === "/oauth/token"
+          ? "token"
+          : null;
+
   // RFC 7591 Dynamic Client Registration
-  if (path === "/oauth/register" && request.method === "POST") {
+  if (oauthAction === "register" && request.method === "POST") {
     let body: Record<string, unknown> = {};
     try {
       body = (await request.json()) as Record<string, unknown>;
@@ -499,7 +568,7 @@ export async function handleOAuthAndMetadata(
     );
   }
 
-  if (path === "/oauth/authorize") {
+  if (oauthAction === "authorize") {
     const isZh = (request.headers.get("Accept-Language") ?? "").toLowerCase().includes("zh");
     const cookies = parseCookies(request.headers.get("Cookie"));
     const sessionSecret = resolveSessionSecret(env.SESSION_SECRET, env.ADMIN_PASSWORD);
@@ -511,6 +580,9 @@ export async function handleOAuthAndMetadata(
     );
 
     const devices = await registry.listDevices();
+    const formAction = pathDeviceId
+      ? `/oauth/d/${encodeURIComponent(pathDeviceId)}/authorize`
+      : "/oauth/authorize";
 
     if (request.method === "GET") {
       const responseType = url.searchParams.get("response_type") ?? "";
@@ -530,9 +602,10 @@ export async function handleOAuthAndMetadata(
 
       const fromResource = extractDeviceIdFromResource(resource);
       const fromClient = devices.find((d) => d.deviceId === clientId)?.deviceId ?? null;
-      const selectedDeviceId = fromResource ?? fromClient ?? devices[0]?.deviceId ?? "primary";
+      const selectedDeviceId = pathDeviceId ?? fromResource ?? fromClient ?? devices[0]?.deviceId ?? "primary";
 
       const html = renderConsentPage({
+        formAction,
         clientId,
         redirectUri,
         state,
@@ -542,6 +615,7 @@ export async function handleOAuthAndMetadata(
         devices,
         selectedDeviceId,
         hasAdminSession,
+        allowAllChecked: devices.length > 1,
         isZh
       });
       return new Response(html, {
@@ -559,8 +633,9 @@ export async function handleOAuthAndMetadata(
       const codeChallenge = String(form.get("code_challenge") ?? "");
       const codeChallengeMethod = String(form.get("code_challenge_method") ?? "S256");
       const resource = String(form.get("resource") ?? "");
-      const deviceId = String(form.get("device_id") ?? "primary");
+      const deviceId = String(form.get("device_id") ?? pathDeviceId ?? "primary");
       const password = String(form.get("password") ?? "");
+      const wantsAllDevices = String(form.get("scope_mode") ?? "") === "all";
 
       if (!isAllowedRedirectUri(redirectUri, env.OAUTH_ALLOWED_REDIRECT_HOSTS)) {
         return new Response("Invalid redirect_uri", { status: 400 });
@@ -577,18 +652,20 @@ export async function handleOAuthAndMetadata(
       const secrets = await hub.getAuthSecrets();
 
       let authorized = hasAdminSession;
+      let usedAdminAuth = hasAdminSession;
       if (!authorized && password) {
-        const matchesDevice = await constantTimeEquals(password, secrets.gatewayToken);
-        if (matchesDevice) {
+        const adminCheck = await registry.verifyAdminPassword(password);
+        if (adminCheck.ok) {
           authorized = true;
+          usedAdminAuth = true;
         } else {
-          const adminCheck = await registry.verifyAdminPassword(password);
-          authorized = adminCheck.ok;
+          authorized = await constantTimeEquals(password, secrets.gatewayToken);
         }
       }
 
       if (!authorized) {
         const html = renderConsentPage({
+          formAction,
           clientId,
           redirectUri,
           state,
@@ -598,6 +675,7 @@ export async function handleOAuthAndMetadata(
           devices,
           selectedDeviceId: deviceId,
           hasAdminSession: false,
+          allowAllChecked: wantsAllDevices,
           isZh,
           error: isZh
             ? "设备密码或管理员密码错误。"
@@ -609,10 +687,13 @@ export async function handleOAuthAndMetadata(
         });
       }
 
+      const scopeMode: "single" | "all" = usedAdminAuth && wantsAllDevices ? "all" : "single";
       const gwDigest = await digestPrefix(secrets.gatewayToken);
       const codePayload: OAuthCodePayload = {
         kind: "code",
         deviceId,
+        scopeMode,
+        ...(scopeMode === "all" ? { pwVersion } : {}),
         clientId,
         redirectUri,
         codeChallenge,
@@ -628,7 +709,7 @@ export async function handleOAuthAndMetadata(
     }
   }
 
-  if (path === "/oauth/token" && request.method === "POST") {
+  if (oauthAction === "token" && request.method === "POST") {
     const params = new URLSearchParams();
     const contentType = request.headers.get("Content-Type") ?? "";
     if (contentType.includes("application/json")) {
@@ -699,7 +780,11 @@ export async function handleOAuthAndMetadata(
       const hub = env.RELAY_HUB.getByName(payload.deviceId);
       const secrets = await hub.getAuthSecrets();
       if (clientSecret && !clientId.startsWith("dcr_")) {
-        const okSecret = await constantTimeEquals(clientSecret, secrets.gatewayToken);
+        let okSecret = await constantTimeEquals(clientSecret, secrets.gatewayToken);
+        if (!okSecret && payload.scopeMode === "all") {
+          const adminCheck = await registry.verifyAdminPassword(clientSecret);
+          okSecret = adminCheck.ok;
+        }
         if (!okSecret) {
           return Response.json(
             { error: "invalid_client", error_description: "Invalid client_secret" },
@@ -708,12 +793,15 @@ export async function handleOAuthAndMetadata(
         }
       }
 
+      const scopeMode: "single" | "all" = payload.scopeMode === "all" ? "all" : "single";
       const gwDigest = await digestPrefix(secrets.gatewayToken);
       const now = Math.floor(Date.now() / 1000);
       const accessToken = `gmcp_oauth_${await signPayload(
         {
           kind: "access",
           deviceId: payload.deviceId,
+          scopeMode,
+          ...(scopeMode === "all" && payload.pwVersion !== undefined ? { pwVersion: payload.pwVersion } : {}),
           clientId: clientId || payload.clientId,
           gwDigest,
           exp: now + 60 * 60 * 24 * 7
@@ -724,6 +812,8 @@ export async function handleOAuthAndMetadata(
         {
           kind: "refresh",
           deviceId: payload.deviceId,
+          scopeMode,
+          ...(scopeMode === "all" && payload.pwVersion !== undefined ? { pwVersion: payload.pwVersion } : {}),
           clientId: clientId || payload.clientId,
           gwDigest,
           exp: now + 60 * 60 * 24 * 30
@@ -755,7 +845,16 @@ export async function handleOAuthAndMetadata(
       const hub = env.RELAY_HUB.getByName(payload.deviceId);
       const secrets = await hub.getAuthSecrets();
       const currentDigest = await digestPrefix(secrets.gatewayToken);
-      if (!(await constantTimeEquals(payload.gwDigest, currentDigest))) {
+      const scopeMode: "single" | "all" = payload.scopeMode === "all" ? "all" : "single";
+      if (scopeMode === "all") {
+        const currentPwVer = await registry.getPasswordVersion();
+        if (typeof payload.pwVersion !== "number" || payload.pwVersion !== currentPwVer) {
+          return Response.json(
+            { error: "invalid_grant", error_description: "Admin password was rotated" },
+            { status: 400, headers: corsHeaders }
+          );
+        }
+      } else if (!(await constantTimeEquals(payload.gwDigest, currentDigest))) {
         return Response.json(
           { error: "invalid_grant", error_description: "Device password was rotated" },
           { status: 400, headers: corsHeaders }
@@ -767,6 +866,8 @@ export async function handleOAuthAndMetadata(
         {
           kind: "access",
           deviceId: payload.deviceId,
+          scopeMode,
+          ...(scopeMode === "all" && payload.pwVersion !== undefined ? { pwVersion: payload.pwVersion } : {}),
           clientId: payload.clientId,
           gwDigest: currentDigest,
           exp: now + 60 * 60 * 24 * 7
