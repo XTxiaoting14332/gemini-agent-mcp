@@ -193,6 +193,7 @@ export function OverviewTab({
               <div className="text-[12px] font-mono text-[var(--text-muted)] truncate">
                 {activeDevice.hostname} · {activeDevice.platform}/{activeDevice.arch} ·{" "}
                 {activeDevice.nodeVersion}
+                {activeDevice.clientVersion ? ` · ${activeDevice.clientVersion}` : ""}
               </div>
             </div>
           </div>

@@ -8,7 +8,11 @@ import type {
   WsServerToClientMessage
 } from "@gemini-mcp/shared";
 import { loadConfigFile, saveConfigFile, type ClientConfig } from "./config.js";
+import { killAllBackgroundJobs } from "./jobs.js";
 import { handleToolRequest } from "./tools.js";
+
+const CLIENT_VERSION = "v0.1.6";
+const HEARTBEAT_TIMEOUT_MS = 75_000;
 
 export interface RelayClientOptions {
   url: string;
@@ -27,6 +31,7 @@ export class RelayWsClient {
   private stopped = false;
   private backoffMs = 1000;
   private lastAssigned: DeviceAssignedPayload | null = null;
+  private lastMessageAt = 0;
 
   constructor(private readonly options: RelayClientOptions) {}
 
@@ -70,6 +75,7 @@ export class RelayWsClient {
       this.ws.close(1000, "Client shutdown");
       this.ws = null;
     }
+    killAllBackgroundJobs();
   }
 
   private persistAssignedCredentials(assigned: DeviceAssignedPayload): void {
@@ -114,6 +120,7 @@ export class RelayWsClient {
 
     ws.on("open", () => {
       this.backoffMs = 1000;
+      this.lastMessageAt = Date.now();
       console.log("[gemini-mcp-client] WebSocket connected. Performing handshake...");
 
       const hello: ClientHelloPayload = {
@@ -124,6 +131,7 @@ export class RelayWsClient {
         platform: process.platform,
         arch: process.arch,
         nodeVersion: process.version,
+        clientVersion: CLIENT_VERSION,
         pid: process.pid,
         ...(this.options.skillsConfig ? { skillsConfig: this.options.skillsConfig } : {})
       };
@@ -134,12 +142,20 @@ export class RelayWsClient {
       }
       this.pingTimer = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
+          if (Date.now() - this.lastMessageAt > HEARTBEAT_TIMEOUT_MS) {
+            console.warn(
+              `[gemini-mcp-client] Heartbeat timeout (no response in ${HEARTBEAT_TIMEOUT_MS}ms), reconnecting...`
+            );
+            ws.terminate();
+            return;
+          }
           ws.send("ping");
         }
       }, 30_000);
     });
 
     ws.on("message", async (data) => {
+      this.lastMessageAt = Date.now();
       const text = data.toString("utf8");
       if (text === "pong") {
         return;

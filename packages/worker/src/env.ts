@@ -9,4 +9,5 @@ export interface Env {
   GATEWAY_TOKEN?: string;
   CLIENT_TOKEN?: string;
   SESSION_SECRET?: string;
+  OAUTH_ALLOWED_REDIRECT_HOSTS?: string;
 }

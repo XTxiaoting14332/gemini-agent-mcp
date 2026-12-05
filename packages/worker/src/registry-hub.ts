@@ -15,6 +15,7 @@ interface DeviceRow extends Record<string, SqlStorageValue> {
   platform: string;
   arch: string;
   node_version: string;
+  client_version: string | null;
   online: number;
   connected_at: number | null;
   last_seen_at: number | null;
@@ -29,6 +30,7 @@ function mapDeviceRow(row: DeviceRow): DeviceSummary {
     platform: row.platform,
     arch: row.arch,
     nodeVersion: row.node_version,
+    ...(row.client_version ? { clientVersion: row.client_version } : {}),
     online: row.online === 1,
     connectedAt: row.connected_at,
     lastSeenAt: row.last_seen_at,
@@ -56,9 +58,16 @@ export class RegistryHub extends DurableObject<Env> {
           online INTEGER NOT NULL DEFAULT 0,
           connected_at INTEGER,
           last_seen_at INTEGER,
-          created_at INTEGER NOT NULL
+          created_at INTEGER NOT NULL,
+          client_version TEXT
         );
       `);
+
+      try {
+        this.ctx.storage.sql.exec("ALTER TABLE devices ADD COLUMN client_version TEXT");
+      } catch {
+        // column already exists on migrated Durable Objects
+      }
 
       if (!this.getSetting("clientToken")) {
         const initialClientToken = this.env.CLIENT_TOKEN?.trim() || generateToken("gcli_");
@@ -177,22 +186,28 @@ export class RegistryHub extends DurableObject<Env> {
     platform: string;
     arch: string;
     nodeVersion: string;
+    clientVersion?: string;
     online: boolean;
     connectedAt: number | null;
     lastSeenAt: number | null;
   }): Promise<DeviceSummary> {
     const now = Date.now();
+    const clientVersion =
+      typeof input.clientVersion === "string" && input.clientVersion.trim()
+        ? input.clientVersion.trim()
+        : null;
     this.ctx.storage.sql.exec(
       `INSERT INTO devices (
-        device_id, name, hostname, platform, arch, node_version,
+        device_id, name, hostname, platform, arch, node_version, client_version,
         online, connected_at, last_seen_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(device_id) DO UPDATE SET
         name = excluded.name,
         hostname = excluded.hostname,
         platform = excluded.platform,
         arch = excluded.arch,
         node_version = excluded.node_version,
+        client_version = COALESCE(excluded.client_version, devices.client_version),
         online = excluded.online,
         connected_at = COALESCE(excluded.connected_at, devices.connected_at),
         last_seen_at = COALESCE(excluded.last_seen_at, devices.last_seen_at)`,
@@ -202,6 +217,7 @@ export class RegistryHub extends DurableObject<Env> {
       input.platform,
       input.arch,
       input.nodeVersion,
+      clientVersion,
       input.online ? 1 : 0,
       input.connectedAt,
       input.lastSeenAt,

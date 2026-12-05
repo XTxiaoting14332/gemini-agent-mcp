@@ -171,17 +171,39 @@ function extractDeviceIdFromResource(resource: string | null): string | null {
   }
 }
 
-function isAllowedRedirectUri(raw: string): boolean {
+function matchHostPattern(hostname: string, pattern: string): boolean {
+  const host = hostname.toLowerCase();
+  const pat = pattern.trim().toLowerCase();
+  if (!pat) return false;
+  if (pat.startsWith("*.")) {
+    const suffix = pat.slice(1); // includes leading dot
+    return host.length > suffix.length && host.endsWith(suffix);
+  }
+  return host === pat;
+}
+
+function isAllowedRedirectUri(raw: string, allowedHostsRaw?: string): boolean {
   try {
     const u = new URL(raw);
-    if (u.protocol === "https:") return true;
     if (
       u.protocol === "http:" &&
       (u.hostname === "localhost" || u.hostname === "127.0.0.1")
     ) {
       return true;
     }
-    return false;
+    if (u.protocol !== "https:") {
+      return false;
+    }
+    if (allowedHostsRaw && allowedHostsRaw.trim().length > 0) {
+      const patterns = allowedHostsRaw
+        .split(",")
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (patterns.length > 0) {
+        return patterns.some((pat) => matchHostPattern(u.hostname, pat));
+      }
+    }
+    return true;
   } catch {
     return false;
   }
@@ -502,7 +524,7 @@ export async function handleOAuthAndMetadata(
       if (responseType !== "code") {
         return new Response("Unsupported response_type (expected 'code')", { status: 400 });
       }
-      if (!isAllowedRedirectUri(redirectUri)) {
+      if (!isAllowedRedirectUri(redirectUri, env.OAUTH_ALLOWED_REDIRECT_HOSTS)) {
         return new Response("Invalid or unsupported redirect_uri", { status: 400 });
       }
 
@@ -540,7 +562,7 @@ export async function handleOAuthAndMetadata(
       const deviceId = String(form.get("device_id") ?? "primary");
       const password = String(form.get("password") ?? "");
 
-      if (!isAllowedRedirectUri(redirectUri)) {
+      if (!isAllowedRedirectUri(redirectUri, env.OAUTH_ALLOWED_REDIRECT_HOSTS)) {
         return new Response("Invalid redirect_uri", { status: 400 });
       }
 

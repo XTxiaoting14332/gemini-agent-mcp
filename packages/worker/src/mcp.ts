@@ -310,6 +310,24 @@ async function handleToolCall(
     });
   }
 
+  if (name === "reject_command") {
+    const approvalId = typeof args.approval_id === "string" ? args.approval_id.trim() : "";
+    if (!approvalId) {
+      return mcpTextResult({ error: "Missing required parameter: approval_id" }, true);
+    }
+    const reason = typeof args.reason === "string" ? args.reason : undefined;
+    const updated = await hub.resolvePendingCommand(approvalId, "reject", reason);
+    if (!updated) {
+      return mcpTextResult({ error: `Approval ID '${approvalId}' not found` }, true);
+    }
+    return mcpTextResult({
+      status: "REJECTED",
+      approval_id: updated.id,
+      command: updated.command,
+      message: "Command execution cancelled as requested by user."
+    });
+  }
+
   if (name === "run_command") {
     const command = typeof args.command === "string" ? args.command : "";
     if (!command.trim()) {
@@ -485,6 +503,104 @@ async function handleToolCall(
     });
   }
 
+  if (name === "start_background_command") {
+    const command = typeof args.command === "string" ? args.command : "";
+    if (!command.trim()) {
+      const errMsg = "Missing required parameter: command";
+      await hub.recordActivity("command", "start_background_command validation failed", errMsg, "error");
+      return mcpTextResult({ error: errMsg }, true);
+    }
+
+    const [settings, workspaces] = await Promise.all([
+      hub.getSettings(false),
+      hub.listWorkspaces()
+    ]);
+
+    let resolved: { cwd: string; workspace: Workspace | null };
+    try {
+      resolved = resolveCommandWorkspaceAndCwd(workspaces, args.cwd, args.workspace);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      await hub.recordActivity("command", "start_background_command validation failed", errMsg, "error");
+      return mcpTextResult({ error: errMsg }, true);
+    }
+
+    if (args.user_approved !== true) {
+      const gate = await hub.checkAndRecordTodoGate();
+      if (!gate.allowed) {
+        return mcpTextResult(
+          {
+            status: "TODO_LIST_REQUIRED",
+            error: "Long/multi-step task detected without an active todo list.",
+            recent_untracked_mutations: gate.recentMutations,
+            instruction_to_assistant:
+              "STOP. Before continuing this multi-step task, call manage_todo_list with action='set', a concise title, and your ordered checklist items (marking the current step 'in_progress'). Then retry this tool call. Update items as you complete them and call action='clear' when finished."
+          },
+          true
+        );
+      }
+    }
+
+    const assessment = assessCommandRisk(command, args.risk_level, args.risk_reason);
+    if (settings.executionMode === "bypass" || assessment.effectiveRisk === "safe") {
+      const result = await hub.executeRemoteTool("start_background_command", {
+        command,
+        cwd: resolved.cwd
+      });
+      return mcpToolResult(result);
+    }
+
+    const userApproved = args.user_approved === true;
+    const approvalId = typeof args.approval_id === "string" ? args.approval_id.trim() : "";
+
+    if (userApproved && approvalId) {
+      const pending = await hub.getCommandById(approvalId);
+      if (!pending) {
+        return mcpTextResult({ error: `Invalid approval_id '${approvalId}'` }, true);
+      }
+      if (pending.command !== command || pending.cwd !== resolved.cwd) {
+        return mcpTextResult(
+          {
+            error:
+              "Approval mismatch: command or cwd differs from the pending approval request. Request a fresh approval."
+          },
+          true
+        );
+      }
+      if (pending.status === "rejected") {
+        return mcpTextResult(
+          { status: "REJECTED", error: "This command was already rejected by the user." },
+          true
+        );
+      }
+      const result = await hub.startApprovedBackgroundCommand(approvalId);
+      return mcpToolResult(result);
+    }
+
+    const pending = await hub.createPendingCommand({
+      workspaceId: resolved.workspace?.id ?? null,
+      workspaceName: resolved.workspace?.name ?? null,
+      command,
+      cwd: resolved.cwd,
+      mode: "auto",
+      modelRisk: assessment.modelRisk,
+      effectiveRisk: assessment.effectiveRisk,
+      riskReason: assessment.reason
+    });
+
+    return mcpTextResult({
+      status: "APPROVAL_REQUIRED",
+      approval_id: pending.id,
+      command: pending.command,
+      cwd: pending.cwd,
+      effective_risk: pending.effectiveRisk,
+      escalated_by_policy: assessment.escalated,
+      risk_reason: pending.riskReason,
+      instruction_to_assistant:
+        `STOP and ask the user in the chat before starting this background command. Show the command (${pending.command}), working directory (${pending.cwd}), risk level (${pending.effectiveRisk}), and reason (${pending.riskReason}). Ask the user to reply "允许" (Allow) or "拒绝" (Reject). Only if the user replies "允许", call start_background_command again with the exact same command, cwd, user_approved=true, and approval_id="${pending.id}". If the user replies "拒绝", call reject_command with approval_id="${pending.id}".`
+    });
+  }
+
   // Forward all other workspace/file/git/system tools to the connected local client
   const knownRemoteTools = new Set([
     "list_dir",
@@ -496,7 +612,9 @@ async function handleToolCall(
     "grep_search",
     "git_status",
     "git_diff",
-    "get_system_info"
+    "get_system_info",
+    "get_command_output",
+    "kill_command"
   ]);
 
   if (!knownRemoteTools.has(name)) {

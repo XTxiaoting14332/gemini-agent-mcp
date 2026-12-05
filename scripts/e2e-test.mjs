@@ -168,6 +168,7 @@ async function run() {
     const { devices } = await devsRes.json();
     assert.equal(devices.length, 2);
     assert.ok(devices.every((d) => d.online));
+    assert.ok(devices.every((d) => d.clientVersion === "v0.1.6"));
 
     console.log("4. Verifying per-device token isolation & custom password update...");
     const crossAuth = await mcpCall(cfg2.mcpUrl, "initialize", {}, cfg1.gatewayToken);
@@ -623,7 +624,7 @@ async function run() {
     const minimalAutoPayload = JSON.parse(minimalAutoCmd.body.result.content[0].text);
     assert.equal(minimalAutoPayload.status, "APPROVAL_REQUIRED");
     assert.equal(minimalAutoPayload.effective_risk, "moderate");
-    await mcpCall(
+    const rejectRes = await mcpCall(
       cfg1.mcpUrl,
       "tools/call",
       {
@@ -632,6 +633,15 @@ async function run() {
       },
       customDevicePass
     );
+    assert.equal(rejectRes.body.result.isError, undefined);
+    const rejectPayload = JSON.parse(rejectRes.body.result.content[0].text);
+    assert.equal(rejectPayload.status, "REJECTED");
+    const cmdsAfterReject = await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/commands?limit=20`, {
+      headers: { Cookie: cookieHeader }
+    });
+    const cmdsJson = await cmdsAfterReject.json();
+    const rejectedRow = cmdsJson.commands.find((c) => c.id === minimalAutoPayload.approval_id);
+    assert.equal(rejectedRow?.status, "rejected");
 
     await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/settings`, {
       method: "PATCH",
@@ -839,6 +849,67 @@ async function run() {
         payload.stderr.includes("[Timed out"),
         `${label} expected stderr to include timeout marker, got ${JSON.stringify(payload)}`
       );
+    }
+
+    console.log("10. Testing background command management (start/poll/kill on Go + Node)...");
+    await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      {
+        name: "manage_todo_list",
+        arguments: {
+          action: "set",
+          title: "Background command E2E test",
+          items: [{ id: "1", title: "Start/poll/kill background job", status: "in_progress" }]
+        }
+      },
+      customDevicePass
+    );
+    for (const [label, mcpUrl, token, cwdPath] of [
+      ["Go client", cfg1.mcpUrl, customDevicePass, tempWs1],
+      ["Node client", cfg2.mcpUrl, cfg2.gatewayToken, tempWs2]
+    ]) {
+      const startRes = await mcpCall(
+        mcpUrl,
+        "tools/call",
+        {
+          name: "start_background_command",
+          arguments: { command: "echo bg_started_ok && sleep 30", cwd: cwdPath }
+        },
+        token
+      );
+      assert.equal(
+        startRes.body.result.isError,
+        undefined,
+        `${label} start failed: ${JSON.stringify(startRes.body.result)}`
+      );
+      const started = JSON.parse(startRes.body.result.content[0].text);
+      assert.ok(started.job_id, `${label} missing job_id`);
+
+      const pollRes = await mcpCall(
+        mcpUrl,
+        "tools/call",
+        {
+          name: "get_command_output",
+          arguments: { job_id: started.job_id, wait_ms: 400 }
+        },
+        token
+      );
+      const polled = JSON.parse(pollRes.body.result.content[0].text);
+      assert.equal(polled.status, "running", `${label} expected running`);
+      assert.ok(polled.stdout.includes("bg_started_ok"), `${label} missing bg_started_ok`);
+
+      const killRes = await mcpCall(
+        mcpUrl,
+        "tools/call",
+        {
+          name: "kill_command",
+          arguments: { job_id: started.job_id }
+        },
+        token
+      );
+      const killed = JSON.parse(killRes.body.result.content[0].text);
+      assert.equal(killed.status, "killed", `${label} expected killed`);
     }
 
     console.log("ALL MULTI-DEVICE E2E CHECKS PASSED!");

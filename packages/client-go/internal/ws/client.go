@@ -3,7 +3,9 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -106,7 +108,9 @@ func (c *Client) persistAssigned(assigned protocol.DeviceAssignedPayload) {
 }
 
 func (c *Client) Run(ctx context.Context) {
+	defer tools.KillAllBackgroundJobs()
 	backoff := 1 * time.Second
+	const heartbeatReadTimeout = 75 * time.Second
 
 	for {
 		if ctx.Err() != nil {
@@ -148,15 +152,16 @@ func (c *Client) Run(ctx context.Context) {
 
 		hostname, _ := os.Hostname()
 		hello := protocol.ClientHelloPayload{
-			Type:         "client_hello",
-			DeviceID:     c.opts.DeviceID,
-			Name:         c.opts.Name,
-			Hostname:     hostname,
-			Platform:     runtime.GOOS,
-			Arch:         runtime.GOARCH,
-			NodeVersion:  runtime.Version(),
-			PID:          os.Getpid(),
-			SkillsConfig: c.opts.SkillsConfig,
+			Type:          "client_hello",
+			DeviceID:      c.opts.DeviceID,
+			Name:          c.opts.Name,
+			Hostname:      hostname,
+			Platform:      runtime.GOOS,
+			Arch:          runtime.GOARCH,
+			NodeVersion:   runtime.Version(),
+			ClientVersion: protocol.ClientVersion,
+			PID:           os.Getpid(),
+			SkillsConfig:  c.opts.SkillsConfig,
 		}
 		if err := c.writeJSON(conn, hello); err != nil {
 			_ = conn.Close()
@@ -190,10 +195,16 @@ func (c *Client) Run(ctx context.Context) {
 		}()
 
 		for {
+			_ = conn.SetReadDeadline(time.Now().Add(heartbeatReadTimeout))
 			_, msgBytes, err := conn.ReadMessage()
 			if err != nil {
 				if ctx.Err() == nil {
-					fmt.Fprintf(os.Stderr, "[gemini-mcp] Disconnected: %v\n", err)
+					var netErr net.Error
+					if errors.As(err, &netErr) && netErr.Timeout() {
+						fmt.Fprintf(os.Stderr, "[gemini-mcp] Heartbeat timeout (no response in %s), reconnecting...\n", heartbeatReadTimeout)
+					} else {
+						fmt.Fprintf(os.Stderr, "[gemini-mcp] Disconnected: %v\n", err)
+					}
 				}
 				break
 			}

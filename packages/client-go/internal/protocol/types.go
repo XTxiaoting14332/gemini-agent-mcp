@@ -39,16 +39,20 @@ type SkillsConfigHint struct {
 	CustomPaths  []string `json:"customPaths,omitempty"`
 }
 
+// ClientVersion can be overridden via -ldflags at build time.
+var ClientVersion = "v0.1.6"
+
 type ClientHelloPayload struct {
-	Type         string            `json:"type"`
-	DeviceID     string            `json:"deviceId"`
-	Name         string            `json:"name"`
-	Hostname     string            `json:"hostname"`
-	Platform     string            `json:"platform"`
-	Arch         string            `json:"arch"`
-	NodeVersion  string            `json:"nodeVersion"`
-	PID          int               `json:"pid"`
-	SkillsConfig *SkillsConfigHint `json:"skillsConfig,omitempty"`
+	Type          string            `json:"type"`
+	DeviceID      string            `json:"deviceId"`
+	Name          string            `json:"name"`
+	Hostname      string            `json:"hostname"`
+	Platform      string            `json:"platform"`
+	Arch          string            `json:"arch"`
+	NodeVersion   string            `json:"nodeVersion"`
+	ClientVersion string            `json:"clientVersion,omitempty"`
+	PID           int               `json:"pid"`
+	SkillsConfig  *SkillsConfigHint `json:"skillsConfig,omitempty"`
 }
 
 type DeviceAssignedPayload struct {

@@ -518,6 +518,11 @@ export class RelayHub extends DurableObject<Env> {
         platform: hello.platform || "unknown",
         arch: hello.arch || "unknown",
         nodeVersion: hello.nodeVersion || "unknown",
+        ...(typeof hello.clientVersion === "string" && hello.clientVersion.trim()
+          ? { clientVersion: hello.clientVersion.trim() }
+          : "clientVersion" in existing && existing.clientVersion
+            ? { clientVersion: existing.clientVersion }
+            : {}),
         pid: hello.pid || 0,
         connectedAt: existing.connectedAt,
         lastSeenAt: Date.now()
@@ -532,6 +537,7 @@ export class RelayHub extends DurableObject<Env> {
         platform: updated.platform,
         arch: updated.arch,
         nodeVersion: updated.nodeVersion,
+        ...(updated.clientVersion ? { clientVersion: updated.clientVersion } : {}),
         online: true,
         connectedAt: updated.connectedAt,
         lastSeenAt: updated.lastSeenAt
@@ -1662,5 +1668,74 @@ export class RelayHub extends DurableObject<Env> {
       riskReason: existing.riskReason,
       approvalStatus: "user_approved"
     });
+  }
+
+  async startApprovedBackgroundCommand(approvalId: string): Promise<unknown> {
+    const existing = await this.getCommandById(approvalId);
+    if (!existing) {
+      throw new Error(`Approval ID '${approvalId}' not found`);
+    }
+    if (existing.status !== "pending_approval") {
+      throw new Error(`Approval ID '${approvalId}' is not pending (status: ${existing.status})`);
+    }
+
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      "UPDATE commands SET status = 'user_approved', resolved_at = ? WHERE id = ?",
+      now,
+      approvalId
+    );
+
+    try {
+      const res = await this.dispatchToolToClient("start_background_command", {
+        command: existing.command,
+        cwd: existing.cwd
+      });
+      if (!res.ok) {
+        const errMsg = res.error ?? "Failed to start background command";
+        this.ctx.storage.sql.exec(
+          "UPDATE commands SET status = 'failed', exit_code = 1, stderr = ?, resolved_at = ? WHERE id = ?",
+          truncateOutput(errMsg),
+          Date.now(),
+          approvalId
+        );
+        const failed = mapCommandRow(
+          this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", approvalId).one()
+        );
+        this.broadcastUi({ type: "command_updated", payload: failed });
+        this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
+        this.addActivity("command", "Background command failed", `${existing.command} @ ${existing.cwd}`, "error");
+        throw new Error(errMsg);
+      }
+
+      const summary = JSON.stringify(res.result ?? {});
+      this.ctx.storage.sql.exec(
+        "UPDATE commands SET status = 'user_approved', exit_code = 0, stdout = ?, resolved_at = ? WHERE id = ?",
+        truncateOutput(summary),
+        Date.now(),
+        approvalId
+      );
+      const updated = mapCommandRow(
+        this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", approvalId).one()
+      );
+      this.broadcastUi({ type: "command_updated", payload: updated });
+      this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
+      this.addActivity("command", "Background command started", `${existing.command} @ ${existing.cwd}`, "success");
+      return res.result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.ctx.storage.sql.exec(
+        "UPDATE commands SET status = 'failed', exit_code = 1, stderr = ?, resolved_at = ? WHERE id = ?",
+        truncateOutput(msg),
+        Date.now(),
+        approvalId
+      );
+      const failed = mapCommandRow(
+        this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", approvalId).one()
+      );
+      this.broadcastUi({ type: "command_updated", payload: failed });
+      this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
+      throw err;
+    }
   }
 }

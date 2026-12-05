@@ -774,6 +774,55 @@ func HandleToolRequest(req protocol.ToolRequestPayload) protocol.ToolResponsePay
 			Result:        cmdRes,
 		}
 
+	case "start_background_command":
+		command := getString(req.Args, "command")
+		target, err := security.ResolveSafePath(getString(req.Args, "cwd"), getString(req.Args, "workspace"), req.Workspaces)
+		if err != nil {
+			return errResp(req.RequestID, err)
+		}
+		info, err := os.Stat(target.ResolvedPath)
+		if err != nil || !info.IsDir() {
+			return errResp(req.RequestID, fmt.Errorf("cwd '%s' is not a directory", target.ResolvedPath))
+		}
+		jobRes, err := StartBackgroundCommand(command, target.ResolvedPath)
+		if err != nil {
+			return errResp(req.RequestID, err)
+		}
+		return protocol.ToolResponsePayload{
+			Type:      "tool_response",
+			RequestID: req.RequestID,
+			OK:        true,
+			Result:    jobRes,
+		}
+
+	case "get_command_output":
+		jobID := getString(req.Args, "job_id")
+		tailLines, _ := getInt(req.Args, "tail_lines", 0)
+		waitMs, _ := getInt(req.Args, "wait_ms", 0)
+		jobRes, err := GetCommandOutput(jobID, tailLines, waitMs)
+		if err != nil {
+			return errResp(req.RequestID, err)
+		}
+		return protocol.ToolResponsePayload{
+			Type:      "tool_response",
+			RequestID: req.RequestID,
+			OK:        true,
+			Result:    jobRes,
+		}
+
+	case "kill_command":
+		jobID := getString(req.Args, "job_id")
+		jobRes, err := KillCommand(jobID)
+		if err != nil {
+			return errResp(req.RequestID, err)
+		}
+		return protocol.ToolResponsePayload{
+			Type:      "tool_response",
+			RequestID: req.RequestID,
+			OK:        true,
+			Result:    jobRes,
+		}
+
 	case "git_status":
 		target, err := security.ResolveSafePath(getString(req.Args, "path"), getString(req.Args, "workspace"), req.Workspaces)
 		if err != nil {

@@ -1,9 +1,15 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ToolRequestPayload, ToolResponsePayload, Workspace } from "@gemini-mcp/shared";
 import { buildDiffPayload } from "./diff.js";
+import {
+  getCommandOutput,
+  killCommand,
+  killProcessTree,
+  startBackgroundCommand
+} from "./jobs.js";
 import { resolveRealPathSafe, resolveSafePath } from "./security.js";
 import { readSkillFile, scanSkills } from "./skills.js";
 
@@ -34,42 +40,6 @@ function detectMediaFormat(filePath: string): { mediaType: "image" | "audio" | "
 
 function looksBinary(buf: Buffer): boolean {
   return buf.subarray(0, 8192).includes(0);
-}
-
-function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
-  const pid = child.pid;
-  if (!pid) {
-    try {
-      child.kill(signal);
-    } catch {
-      // ignore
-    }
-    return;
-  }
-  if (process.platform === "win32") {
-    try {
-      spawn("taskkill", ["/T", "/F", "/PID", String(pid)], {
-        stdio: "ignore",
-        windowsHide: true
-      });
-    } catch {
-      try {
-        child.kill();
-      } catch {
-        // ignore
-      }
-    }
-    return;
-  }
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      child.kill(signal);
-    } catch {
-      // ignore
-    }
-  }
 }
 
 function execShellCommand(
@@ -606,6 +576,43 @@ export async function handleToolRequest(req: ToolRequestPayload): Promise<ToolRe
           cwd: target.resolvedPath
         },
         result: cmdResult
+      };
+    }
+
+    if (tool === "start_background_command") {
+      const command = typeof args.command === "string" ? args.command : "";
+      const target = resolveSafePath(args.cwd, args.workspace, workspaces);
+      const stat = fs.statSync(target.resolvedPath);
+      if (!stat.isDirectory()) {
+        throw new Error(`cwd '${target.resolvedPath}' is not a directory`);
+      }
+      return {
+        type: "tool_response",
+        requestId,
+        ok: true,
+        result: startBackgroundCommand(command, target.resolvedPath)
+      };
+    }
+
+    if (tool === "get_command_output") {
+      const jobId = typeof args.job_id === "string" ? args.job_id : "";
+      const tailLines = typeof args.tail_lines === "number" ? args.tail_lines : 0;
+      const waitMs = typeof args.wait_ms === "number" ? args.wait_ms : 0;
+      return {
+        type: "tool_response",
+        requestId,
+        ok: true,
+        result: await getCommandOutput(jobId, tailLines, waitMs)
+      };
+    }
+
+    if (tool === "kill_command") {
+      const jobId = typeof args.job_id === "string" ? args.job_id : "";
+      return {
+        type: "tool_response",
+        requestId,
+        ok: true,
+        result: await killCommand(jobId)
       };
     }
 

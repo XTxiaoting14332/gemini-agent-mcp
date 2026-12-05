@@ -539,6 +539,11 @@ export default function App() {
                                 <div className="text-[12px] font-medium text-[var(--text-heading)] truncate flex items-center gap-1.5">
                                   <Laptop className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
                                   <span className="truncate">{dev.name}</span>
+                                  {dev.clientVersion && (
+                                    <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-[var(--bg-canvas)] border border-[var(--border-default)] text-[var(--text-muted)] shrink-0">
+                                      {dev.clientVersion}
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-[10px] font-mono text-[var(--text-muted)] truncate">
                                   {dev.deviceId} · {dev.platform}

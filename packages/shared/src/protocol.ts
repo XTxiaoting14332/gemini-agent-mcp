@@ -73,6 +73,7 @@ export interface DeviceSummary {
   platform: string;
   arch: string;
   nodeVersion: string;
+  clientVersion?: string;
   online: boolean;
   connectedAt: number | null;
   lastSeenAt: number | null;
@@ -103,6 +104,7 @@ export interface ClientInfo {
   platform: string;
   arch: string;
   nodeVersion: string;
+  clientVersion?: string;
   pid: number;
   connectedAt: number;
   lastSeenAt: number;
@@ -155,6 +157,7 @@ export interface ClientHelloPayload {
   platform: string;
   arch: string;
   nodeVersion: string;
+  clientVersion?: string;
   pid: number;
   skillsConfig?: Partial<SkillsConfig>;
 }
@@ -612,6 +615,84 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         }
       },
       required: ["name"]
+    }
+  },
+  {
+    name: "start_background_command",
+    description:
+      "Start a long-running shell command asynchronously in the background inside an enabled workspace (returns job_id, pid, status immediately). Use this instead of run_command for long builds/installs/dev servers (>60s), then poll with get_command_output or stop with kill_command. Follows the same risk/approval policy as run_command in 'auto' mode.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        command: {
+          type: "string",
+          description: "Shell command to run asynchronously in the background."
+        },
+        cwd: {
+          type: "string",
+          description: "Working directory inside an enabled workspace (defaults to workspace root if omitted when single workspace)."
+        },
+        workspace: {
+          type: "string",
+          description: "Optional workspace name or id."
+        },
+        risk_level: {
+          type: "string",
+          enum: ["safe", "moderate", "high"],
+          description: "Optional model-assessed risk level (defaults to 'moderate' if omitted)."
+        },
+        risk_reason: {
+          type: "string",
+          description: "Optional brief explanation of why this command has the specified risk level."
+        },
+        user_approved: {
+          type: "boolean",
+          description: "Set to true ONLY after the user explicitly replied '允许' in the conversation."
+        },
+        approval_id: {
+          type: "string",
+          description: "Approval ID returned by the prior APPROVAL_REQUIRED response."
+        }
+      },
+      required: ["command"]
+    }
+  },
+  {
+    name: "get_command_output",
+    description:
+      "Poll status and captured stdout/stderr output of a background command started by start_background_command.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job ID returned by start_background_command."
+        },
+        tail_lines: {
+          type: "number",
+          description: "Optional number of trailing lines to return from stdout/stderr."
+        },
+        wait_ms: {
+          type: "number",
+          description: "Optional milliseconds to wait for new output or completion before returning (max 10000ms)."
+        }
+      },
+      required: ["job_id"]
+    }
+  },
+  {
+    name: "kill_command",
+    description:
+      "Terminate a running background command (and its entire spawned process group) started by start_background_command.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job ID returned by start_background_command."
+        }
+      },
+      required: ["job_id"]
     }
   }
 ];
