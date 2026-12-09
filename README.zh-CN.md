@@ -3,6 +3,7 @@
   <h1>gemini-agent-mcp</h1>
   <p>
     <a href="https://github.com/XTxiaoting14332/gemini-agent-mcp/actions/workflows/ci.yml"><img src="https://github.com/XTxiaoting14332/gemini-agent-mcp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://m8ven.ai/mcp/xtxiaoting14332-gemini-agent-mcp-y2pv8v?s=readme"><img src="https://m8ven.ai/badge/mcp/xtxiaoting14332-gemini-agent-mcp-y2pv8v" alt="M8ven Score" /></a>
     <a href="https://github.com/XTxiaoting14332/gemini-agent-mcp/releases"><img src="https://img.shields.io/github/v/release/XTxiaoting14332/gemini-agent-mcp?include_prereleases" alt="Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
     <img src="https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workers" />
