@@ -7,6 +7,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
     <img src="https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workers" />
     <img src="https://img.shields.io/badge/Client-Go%201.24+-00ADD8?logo=go&logoColor=white" alt="Go Client" />
+    [![M8ven Score](https://m8ven.ai/badge/mcp/xtxiaoting14332-gemini-agent-mcp-y2pv8v)](https://m8ven.ai/mcp/xtxiaoting14332-gemini-agent-mcp-y2pv8v?s=readme)
   </p>
 </div>
 
