@@ -21,6 +21,12 @@ import type {
   ToolRequestPayload,
   ToolResponsePayload,
   UiEvent,
+  UpstreamMcpState,
+  UpstreamServerOverride,
+  UpstreamServerSnapshot,
+  UpstreamServerStatus,
+  UpstreamToolsUpdatedPayload,
+  UpstreamToolSummary,
   Workspace,
   WsClientMessage
 } from "@gemini-mcp/shared";
@@ -106,6 +112,15 @@ const MAX_TODO_ITEMS = 50;
 const TODO_GATE_WINDOW_MS = 15 * 60 * 1000;
 const MAX_SKILLS_CUSTOM_PATHS = 20;
 const MAX_SKILLS_INDEXED = 100;
+const MAX_UPSTREAM_SERVERS = 20;
+const MAX_UPSTREAM_TOOLS_TOTAL = 200;
+
+function normalizeUpstreamStatus(raw: unknown): UpstreamServerStatus {
+  if (raw === "connected" || raw === "error" || raw === "disabled" || raw === "connecting") {
+    return raw;
+  }
+  return "error";
+}
 
 function normalizeTodoStatus(raw: unknown): TodoItemStatus {
   if (raw === "in_progress" || raw === "completed" || raw === "blocked" || raw === "pending") {
@@ -473,7 +488,8 @@ export class RelayHub extends DurableObject<Env> {
         commands: await this.listCommands(50),
         activities: await this.listActivities(50),
         todoList: await this.getTodoList(),
-        skills: await this.getSkillsState()
+        skills: await this.getSkillsState(),
+        upstreamMcp: await this.getUpstreamMcpState()
       };
       serverSocket.send(JSON.stringify({ type: "snapshot", payload: snapshot } satisfies UiEvent));
       return new Response(null, { status: 101, webSocket: clientSocket });
@@ -560,10 +576,32 @@ export class RelayHub extends DurableObject<Env> {
         this.setSetting("skills_config", JSON.stringify(nextCfg));
         this.broadcastUi({ type: "skills_updated", payload: await this.getSkillsState() });
       }
+      if (Array.isArray(hello.upstreamServers)) {
+        const nextUpstream = this.saveUpstreamServers(hello.upstreamServers);
+        this.broadcastUi({ type: "upstream_updated", payload: nextUpstream });
+      }
       if (this.getSkillsConfig().enabled) {
         this.ctx.waitUntil(this.rescanSkills(false).catch(() => {}));
       }
       this.broadcastUi({ type: "status_changed", payload: await this.getStatus(deviceId) });
+      return;
+    }
+
+    if (parsed.type === "upstream_tools_updated") {
+      const msg = parsed as UpstreamToolsUpdatedPayload;
+      if (Array.isArray(msg.servers)) {
+        const nextUpstream = this.saveUpstreamServers(msg.servers);
+        this.broadcastUi({ type: "upstream_updated", payload: nextUpstream });
+        const totalTools = nextUpstream.servers
+          .filter((s) => s.enabled)
+          .reduce((sum, s) => sum + s.tools.length, 0);
+        this.addActivity(
+          "settings",
+          `Upstream MCP tools updated (${totalTools})`,
+          `${nextUpstream.servers.length} mounted server(s)`,
+          "info"
+        );
+      }
       return;
     }
 
@@ -1089,6 +1127,295 @@ export class RelayHub extends DurableObject<Env> {
     }
     this.addActivity("tool_call", `Read skill: ${matched.name}`, relFile, "info");
     return res.result;
+  }
+
+  private getUpstreamOverrides(): Record<string, UpstreamServerOverride> {
+    const raw = this.getSetting("upstream_mcp_overrides");
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out: Record<string, UpstreamServerOverride> = {};
+      for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+        if (!val || typeof val !== "object") continue;
+        const rec = val as Record<string, unknown>;
+        const entry: UpstreamServerOverride = {};
+        if (typeof rec.enabled === "boolean") entry.enabled = rec.enabled;
+        if (typeof rec.requireApproval === "boolean") entry.requireApproval = rec.requireApproval;
+        out[key] = entry;
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private getRawUpstreamServers(): { servers: UpstreamServerSnapshot[]; updatedAt: number | null } {
+    const raw = this.getSetting("upstream_mcp_servers");
+    if (!raw) return { servers: [], updatedAt: null };
+    try {
+      const parsed = JSON.parse(raw) as {
+        servers?: unknown[];
+        updatedAt?: number | null;
+      };
+      const servers = Array.isArray(parsed.servers)
+        ? this.normalizeUpstreamServers(parsed.servers)
+        : [];
+      return {
+        servers,
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : null
+      };
+    } catch {
+      return { servers: [], updatedAt: null };
+    }
+  }
+
+  private normalizeUpstreamServers(rawServers: unknown[]): UpstreamServerSnapshot[] {
+    let remainingTools = MAX_UPSTREAM_TOOLS_TOTAL;
+    const result: UpstreamServerSnapshot[] = [];
+    for (const item of rawServers.slice(0, MAX_UPSTREAM_SERVERS)) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const name = typeof rec.name === "string" ? rec.name.trim() : "";
+      if (!name) continue;
+      const transport: "stdio" | "http" = rec.transport === "http" ? "http" : "stdio";
+      const enabled = rec.enabled !== false;
+      const requireApproval = rec.requireApproval === true;
+      const status = normalizeUpstreamStatus(rec.status);
+      const error = typeof rec.error === "string" && rec.error.trim() ? rec.error.trim() : undefined;
+
+      const tools: UpstreamToolSummary[] = [];
+      if (Array.isArray(rec.tools) && remainingTools > 0) {
+        for (const t of rec.tools) {
+          if (remainingTools <= 0) break;
+          if (!t || typeof t !== "object") continue;
+          const tr = t as Record<string, unknown>;
+          const toolName = typeof tr.name === "string" ? tr.name.trim() : "";
+          const originalName =
+            typeof tr.originalName === "string" && tr.originalName.trim()
+              ? tr.originalName.trim()
+              : toolName;
+          if (!toolName || !originalName) continue;
+          const description =
+            typeof tr.description === "string" ? tr.description.trim().slice(0, 1000) : "";
+          const inputSchema =
+            tr.inputSchema && typeof tr.inputSchema === "object" && !Array.isArray(tr.inputSchema)
+              ? (tr.inputSchema as Record<string, unknown>)
+              : { type: "object", properties: {} };
+          tools.push({ name: toolName, originalName, description, inputSchema });
+          remainingTools -= 1;
+        }
+      }
+
+      result.push({
+        name,
+        transport,
+        enabled,
+        requireApproval,
+        status,
+        ...(error ? { error } : {}),
+        tools
+      });
+    }
+    return result;
+  }
+
+  private mergeUpstreamState(
+    rawServers: UpstreamServerSnapshot[],
+    overrides: Record<string, UpstreamServerOverride>,
+    updatedAt: number | null
+  ): UpstreamMcpState {
+    const merged = rawServers.map((srv) => {
+      const ov = overrides[srv.name];
+      const enabled = ov?.enabled !== undefined ? ov.enabled : srv.enabled;
+      const requireApproval =
+        ov?.requireApproval !== undefined ? ov.requireApproval : srv.requireApproval;
+      return {
+        ...srv,
+        enabled,
+        requireApproval,
+        status: enabled ? srv.status : ("disabled" as UpstreamServerStatus)
+      };
+    });
+    return { servers: merged, overrides, updatedAt };
+  }
+
+  private saveUpstreamServers(rawServers: unknown[]): UpstreamMcpState {
+    const normalized = this.normalizeUpstreamServers(rawServers);
+    const updatedAt = Date.now();
+    this.setSetting(
+      "upstream_mcp_servers",
+      JSON.stringify({ servers: normalized, updatedAt })
+    );
+    return this.mergeUpstreamState(normalized, this.getUpstreamOverrides(), updatedAt);
+  }
+
+  private async getUpstreamMcpState(): Promise<UpstreamMcpState> {
+    const raw = this.getRawUpstreamServers();
+    return this.mergeUpstreamState(raw.servers, this.getUpstreamOverrides(), raw.updatedAt);
+  }
+
+  async getUpstreamMcpStateJson(): Promise<string> {
+    return JSON.stringify(await this.getUpstreamMcpState());
+  }
+
+  async updateUpstreamOverrideJson(
+    serverName: string,
+    patch: UpstreamServerOverride
+  ): Promise<string> {
+    const needle = serverName.trim();
+    if (!needle) {
+      throw new Error("Server name is required");
+    }
+    const overrides = this.getUpstreamOverrides();
+    const cur = overrides[needle] ?? {};
+    const next: UpstreamServerOverride = { ...cur };
+    if (typeof patch.enabled === "boolean") next.enabled = patch.enabled;
+    if (typeof patch.requireApproval === "boolean") next.requireApproval = patch.requireApproval;
+    overrides[needle] = next;
+    this.setSetting("upstream_mcp_overrides", JSON.stringify(overrides));
+    const state = await this.getUpstreamMcpState();
+    this.broadcastUi({ type: "upstream_updated", payload: state });
+    this.addActivity(
+      "settings",
+      `Upstream MCP updated: ${needle}`,
+      `enabled=${String(next.enabled ?? "default")}, requireApproval=${String(next.requireApproval ?? "default")}`,
+      "info"
+    );
+    return JSON.stringify(state);
+  }
+
+  async refreshUpstreamMcpJson(strict = false): Promise<string> {
+    if (!this.getActiveClientSocket()) {
+      if (strict) {
+        throw new Error("No local client daemon is connected.");
+      }
+      return JSON.stringify(await this.getUpstreamMcpState());
+    }
+    const res = await this.dispatchToolToClient("refresh_upstream_mcp", {});
+    if (!res.ok) {
+      if (strict) {
+        throw new Error(res.error ?? "Failed to refresh upstream MCP servers");
+      }
+      this.addActivity("tool_call", "Upstream MCP refresh failed", res.error ?? "Unknown error", "error");
+      return JSON.stringify(await this.getUpstreamMcpState());
+    }
+    const rawResult = (res.result && typeof res.result === "object" ? res.result : {}) as {
+      servers?: unknown[];
+    };
+    const state = this.saveUpstreamServers(Array.isArray(rawResult.servers) ? rawResult.servers : []);
+    this.broadcastUi({ type: "upstream_updated", payload: state });
+    const totalTools = state.servers
+      .filter((s) => s.enabled)
+      .reduce((sum, s) => sum + s.tools.length, 0);
+    this.addActivity(
+      "settings",
+      `Upstream MCP refreshed (${totalTools} tools)`,
+      `${state.servers.length} mounted server(s)`,
+      "info"
+    );
+    return JSON.stringify(state);
+  }
+
+  async callUpstreamTool(
+    serverName: string,
+    originalToolName: string,
+    args: Record<string, unknown>
+  ): Promise<unknown> {
+    const res = await this.dispatchToolToClient("call_upstream_tool", {
+      server: serverName,
+      tool: originalToolName,
+      arguments: args
+    });
+    if (!res.ok) {
+      this.addActivity(
+        "tool_call",
+        `Upstream tool failed: ${serverName}__${originalToolName}`,
+        res.error ?? "Unknown error",
+        "error"
+      );
+      throw new Error(res.error ?? `Upstream tool '${serverName}__${originalToolName}' failed`);
+    }
+    this.addActivity(
+      "tool_call",
+      `Executed MCP ${serverName}__${originalToolName}`,
+      JSON.stringify(args).slice(0, 160),
+      "info"
+    );
+    return res.result;
+  }
+
+  async approveAndCallUpstreamTool(
+    approvalId: string,
+    serverName: string,
+    originalToolName: string,
+    args: Record<string, unknown>
+  ): Promise<unknown> {
+    const existing = await this.getCommandById(approvalId);
+    if (!existing) {
+      throw new Error(`Approval ID '${approvalId}' not found`);
+    }
+    if (existing.status !== "pending_approval") {
+      throw new Error(`Approval ID '${approvalId}' is not pending (status: ${existing.status})`);
+    }
+
+    this.ctx.storage.sql.exec(
+      "UPDATE commands SET status = 'user_approved', resolved_at = ? WHERE id = ?",
+      Date.now(),
+      approvalId
+    );
+
+    try {
+      const res = await this.dispatchToolToClient("call_upstream_tool", {
+        server: serverName,
+        tool: originalToolName,
+        arguments: args
+      });
+      if (!res.ok) {
+        const errMsg = res.error ?? `Upstream tool '${serverName}__${originalToolName}' failed`;
+        this.ctx.storage.sql.exec(
+          "UPDATE commands SET status = 'failed', exit_code = 1, stderr = ?, resolved_at = ? WHERE id = ?",
+          truncateOutput(errMsg),
+          Date.now(),
+          approvalId
+        );
+        const failed = mapCommandRow(
+          this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", approvalId).one()
+        );
+        this.broadcastUi({ type: "command_updated", payload: failed });
+        this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
+        this.addActivity("tool_call", `Upstream tool failed: ${serverName}__${originalToolName}`, errMsg, "error");
+        throw new Error(errMsg);
+      }
+
+      this.ctx.storage.sql.exec(
+        "UPDATE commands SET status = 'user_approved', exit_code = 0, stdout = ?, resolved_at = ? WHERE id = ?",
+        truncateOutput(JSON.stringify(res.result ?? {})),
+        Date.now(),
+        approvalId
+      );
+      const updated = mapCommandRow(
+        this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", approvalId).one()
+      );
+      this.broadcastUi({ type: "command_updated", payload: updated });
+      this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
+      this.addActivity("tool_call", `Approved MCP ${serverName}__${originalToolName}`, existing.cwd, "success");
+      return res.result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.ctx.storage.sql.exec(
+        "UPDATE commands SET status = 'failed', exit_code = 1, stderr = ?, resolved_at = ? WHERE id = ?",
+        truncateOutput(msg),
+        Date.now(),
+        approvalId
+      );
+      const failed = mapCommandRow(
+        this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", approvalId).one()
+      );
+      this.broadcastUi({ type: "command_updated", payload: failed });
+      this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
+      throw err;
+    }
   }
 
   async disconnectAllSockets(): Promise<void> {

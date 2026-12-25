@@ -236,6 +236,40 @@ async function handleDeviceScopedApi(
     }
   }
 
+  if (subPath === "/upstream-mcp" && request.method === "GET") {
+    return new Response(await hub.getUpstreamMcpStateJson(), {
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+
+  if (subPath === "/upstream-mcp/refresh" && request.method === "POST") {
+    try {
+      return new Response(await hub.refreshUpstreamMcpJson(true), {
+        headers: { "Content-Type": "application/json" }
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to refresh upstream MCP servers";
+      const status = msg.includes("No local client") ? 503 : 400;
+      return Response.json({ error: msg }, { status });
+    }
+  }
+
+  const upstreamMatch = subPath.match(/^\/upstream-mcp\/([^/]+)$/);
+  if (upstreamMatch?.[1] && request.method === "PATCH") {
+    const serverName = decodeURIComponent(upstreamMatch[1]);
+    const body = (await request.json()) as { enabled?: boolean; requireApproval?: boolean };
+    try {
+      return new Response(await hub.updateUpstreamOverrideJson(serverName, body), {
+        headers: { "Content-Type": "application/json" }
+      });
+    } catch (err) {
+      return Response.json(
+        { error: err instanceof Error ? err.message : "Failed to update upstream MCP override" },
+        { status: 400 }
+      );
+    }
+  }
+
   return Response.json({ error: "Not Found" }, { status: 404 });
 }
 

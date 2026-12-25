@@ -240,7 +240,8 @@ async function main(): Promise<void> {
     name,
     configPath,
     saveConnectionFields: shouldSave,
-    ...(skillsConfigHint ? { skillsConfig: skillsConfigHint } : {})
+    ...(skillsConfigHint ? { skillsConfig: skillsConfigHint } : {}),
+    ...(fileConfig.mcpServers ? { mcpServers: fileConfig.mcpServers } : {})
   });
   client.start();
 

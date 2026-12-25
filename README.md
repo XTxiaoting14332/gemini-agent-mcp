@@ -151,6 +151,27 @@ gemini-mcp init --url https://your-gateway.example.com --token <CLIENT_TOKEN> --
 
 Proxy environments are supported automatically via `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` and the Windows system proxy settings, or can be set explicitly with `--proxy <url>` (e.g. `http://127.0.0.1:7890`, `socks5://127.0.0.1:1080`, or `direct` to bypass).
 
+#### Mounting other local MCP servers (`mcpServers`)
+
+You can aggregate local `stdio` or Streamable HTTP MCP servers through `gemini-agent-mcp` by adding `mcpServers` to `~/.gemini-mcp/config.json` (tools are exposed as `<server>__<tool>` and can be toggled or gated with `auto`-mode approval in the WebUI **Workspaces** tab):
+
+```json
+{
+  "mcpServers": {
+    "sqlite": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-sqlite", "/path/to/db.sqlite"],
+      "requireApproval": true
+    },
+    "local-tool": {
+      "transport": "http",
+      "url": "http://127.0.0.1:9000/mcp"
+    }
+  }
+}
+```
+
 ## Gemini MCP configuration
 
 ### Gemini Web (`gemini.google.com`)

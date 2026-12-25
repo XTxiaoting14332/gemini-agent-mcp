@@ -160,6 +160,21 @@ const zhDict = {
   skillsDiscoveredCount: "已发现技能",
   skillsRemovePathTitle: "移除路径",
 
+  // Mounted Local MCP Servers
+  upstreamTitle: "本地扩展 MCP",
+  upstreamDesc: "挂载本机其他 stdio 或 HTTP MCP Server，以命名空间前缀统一转发给 Gemini，并复用审批机制。",
+  upstreamRefreshBtn: "刷新上游",
+  upstreamRefreshing: "刷新中...",
+  upstreamEmpty: "尚未挂载本地 MCP Server。可在客户端 ~/.gemini-mcp/config.json 的 mcpServers 字段中配置并重启客户端。",
+  upstreamStatusConnected: "已连接",
+  upstreamStatusError: "异常",
+  upstreamStatusDisabled: "已禁用",
+  upstreamStatusConnecting: "连接中",
+  upstreamApprovalBadge: "需审批",
+  upstreamApprovalBtn: "Auto 审批",
+  upstreamNoApprovalBtn: "直通",
+  upstreamToolsCount: "个工具",
+
   // Settings
   settingsDevicePolicyTitle: "设备命令策略",
   settingsDevicePolicyDesc: "控制 Gemini 在此设备上调用 run_command 时的权限审批行为。",
@@ -351,6 +366,20 @@ const enDict: Record<keyof typeof zhDict, string> = {
   skillsNoneFound: "No SKILL.md directories found under configured roots.",
   skillsDiscoveredCount: "Discovered Skills",
   skillsRemovePathTitle: "Remove path",
+
+  upstreamTitle: "Mounted Local MCP",
+  upstreamDesc: "Aggregate local stdio or HTTP MCP servers under namespaced tool prefixes with optional auto-mode approval.",
+  upstreamRefreshBtn: "Refresh",
+  upstreamRefreshing: "Refreshing...",
+  upstreamEmpty: "No local MCP servers mounted yet. Add mcpServers entries to ~/.gemini-mcp/config.json and restart the client.",
+  upstreamStatusConnected: "Connected",
+  upstreamStatusError: "Error",
+  upstreamStatusDisabled: "Disabled",
+  upstreamStatusConnecting: "Connecting",
+  upstreamApprovalBadge: "APPROVAL",
+  upstreamApprovalBtn: "Require Approval",
+  upstreamNoApprovalBtn: "Direct",
+  upstreamToolsCount: "tools",
 
   settingsDevicePolicyTitle: "Device Execution Policy",
   settingsDevicePolicyDesc: "Control how shell commands invoked by Gemini on this device via run_command are authorized.",

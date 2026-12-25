@@ -26,6 +26,7 @@ import type {
   SystemStatus,
   TodoListState,
   UiEvent,
+  UpstreamMcpState,
   Workspace
 } from "@gemini-mcp/shared";
 import { api } from "./api.js";
@@ -46,6 +47,10 @@ function emptySkills(): SkillsState {
     config: { enabled: false, autoDiscover: true, customPaths: [] },
     index: { skills: [], scannedRoots: [], updatedAt: null }
   };
+}
+
+function emptyUpstreamMcp(): UpstreamMcpState {
+  return { servers: [], overrides: {}, updatedAt: null };
 }
 
 function emptyStatus(deviceId: string): SystemStatus {
@@ -87,6 +92,7 @@ export default function App() {
   const [activities, setActivities] = useState<ActivityRecord[]>([]);
   const [todoList, setTodoList] = useState<TodoListState>({ title: "", items: [], updatedAt: null });
   const [skills, setSkills] = useState<SkillsState>(() => emptySkills());
+  const [upstreamMcp, setUpstreamMcp] = useState<UpstreamMcpState>(() => emptyUpstreamMcp());
 
   const wsRef = useRef<WebSocket | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -127,9 +133,10 @@ export default function App() {
       setActivities([]);
       setTodoList({ title: "", items: [], updatedAt: null });
       setSkills(emptySkills());
+      setUpstreamMcp(emptyUpstreamMcp());
       return;
     }
-    const [st, cfg, ws, df, cmd, act, td, sk] = await Promise.all([
+    const [st, cfg, ws, df, cmd, act, td, sk, up] = await Promise.all([
       api.getStatus(devId),
       api.getSettings(devId, false),
       api.listWorkspaces(devId),
@@ -137,7 +144,8 @@ export default function App() {
       api.listCommands(devId, 100),
       api.listActivities(devId, 100),
       api.getTodoList(devId),
-      api.getSkills(devId)
+      api.getSkills(devId),
+      api.getUpstreamMcp(devId)
     ]);
     setStatus(st);
     setSettings((prev) =>
@@ -151,6 +159,7 @@ export default function App() {
     setActivities(act.activities);
     setTodoList(td.todoList);
     setSkills(sk);
+    setUpstreamMcp(up);
   }, []);
 
   useEffect(() => {
@@ -217,6 +226,7 @@ export default function App() {
             activities: ActivityRecord[];
             todoList?: TodoListState;
             skills?: SkillsState;
+            upstreamMcp?: UpstreamMcpState;
           };
           setStatus(snap.status);
           setWorkspaces(snap.workspaces);
@@ -225,6 +235,7 @@ export default function App() {
           setActivities(snap.activities);
           if (snap.todoList) setTodoList(snap.todoList);
           if (snap.skills) setSkills(snap.skills);
+          if (snap.upstreamMcp) setUpstreamMcp(snap.upstreamMcp);
         } else if (parsed.type === "status_changed") {
           setStatus(parsed.payload as SystemStatus);
           loadGlobal().catch(() => {});
@@ -249,6 +260,8 @@ export default function App() {
           setTodoList(parsed.payload as TodoListState);
         } else if (parsed.type === "skills_updated") {
           setSkills(parsed.payload as SkillsState);
+        } else if (parsed.type === "upstream_updated") {
+          setUpstreamMcp(parsed.payload as UpstreamMcpState);
         } else if (parsed.type === "settings_updated") {
           const incoming = parsed.payload as PublicSettings;
           setSettings((prev) =>
@@ -659,8 +672,10 @@ export default function App() {
                 deviceId={effectiveDeviceId}
                 workspaces={workspaces}
                 skills={skills}
+                upstreamMcp={upstreamMcp}
                 clientOnline={status.online}
                 onSkillsUpdated={setSkills}
+                onUpstreamUpdated={setUpstreamMcp}
                 onRefresh={() => loadDeviceData(effectiveDeviceId)}
               />
             ) : (

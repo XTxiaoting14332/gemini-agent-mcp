@@ -3,6 +3,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+export interface UpstreamServerConfig {
+  transport?: "stdio" | "http";
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+  requireApproval?: boolean;
+}
+
 export interface ClientConfig {
   serverUrl: string;
   clientToken: string;
@@ -14,6 +26,7 @@ export interface ClientConfig {
   enableSkills?: boolean;
   autoDiscoverSkills?: boolean;
   skillsDirs?: string[];
+  mcpServers?: Record<string, UpstreamServerConfig>;
   updatedAt?: string;
 }
 

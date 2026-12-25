@@ -9,19 +9,32 @@ import (
 	"path/filepath"
 )
 
+type UpstreamServerConfig struct {
+	Transport       string            `json:"transport,omitempty"`
+	Command         string            `json:"command,omitempty"`
+	Args            []string          `json:"args,omitempty"`
+	Env             map[string]string `json:"env,omitempty"`
+	Cwd             string            `json:"cwd,omitempty"`
+	URL             string            `json:"url,omitempty"`
+	Headers         map[string]string `json:"headers,omitempty"`
+	Enabled         *bool             `json:"enabled,omitempty"`
+	RequireApproval *bool             `json:"requireApproval,omitempty"`
+}
+
 type ClientConfig struct {
-	ServerURL          string   `json:"serverUrl"`
-	ClientToken        string   `json:"clientToken"`
-	DeviceID           string   `json:"deviceId"`
-	DeviceName         string   `json:"deviceName"`
-	McpURL             string   `json:"mcpUrl,omitempty"`
-	GatewayToken       string   `json:"gatewayToken,omitempty"`
-	GatewayHeaderName  string   `json:"gatewayHeaderName,omitempty"`
-	ProxyURL           string   `json:"proxyUrl,omitempty"`
-	EnableSkills       *bool    `json:"enableSkills,omitempty"`
-	AutoDiscoverSkills *bool    `json:"autoDiscoverSkills,omitempty"`
-	SkillsDirs         []string `json:"skillsDirs,omitempty"`
-	UpdatedAt          string   `json:"updatedAt,omitempty"`
+	ServerURL          string                          `json:"serverUrl"`
+	ClientToken        string                          `json:"clientToken"`
+	DeviceID           string                          `json:"deviceId"`
+	DeviceName         string                          `json:"deviceName"`
+	McpURL             string                          `json:"mcpUrl,omitempty"`
+	GatewayToken       string                          `json:"gatewayToken,omitempty"`
+	GatewayHeaderName  string                          `json:"gatewayHeaderName,omitempty"`
+	ProxyURL           string                          `json:"proxyUrl,omitempty"`
+	EnableSkills       *bool                           `json:"enableSkills,omitempty"`
+	AutoDiscoverSkills *bool                           `json:"autoDiscoverSkills,omitempty"`
+	SkillsDirs         []string                        `json:"skillsDirs,omitempty"`
+	McpServers         map[string]UpstreamServerConfig `json:"mcpServers,omitempty"`
+	UpdatedAt          string                          `json:"updatedAt,omitempty"`
 }
 
 func DefaultConfigPath() (string, error) {

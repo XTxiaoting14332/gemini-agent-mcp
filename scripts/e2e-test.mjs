@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
@@ -93,8 +94,74 @@ async function run() {
   let workerProc;
   let clientProc1;
   let clientProc2;
+  let upstreamHttpServer;
 
   try {
+    // Local mock upstream HTTP MCP server (Issue #9)
+    upstreamHttpServer = http.createServer((req, res) => {
+      if (req.method !== "POST") {
+        res.writeHead(405).end();
+        return;
+      }
+      let raw = "";
+      req.on("data", (c) => (raw += c.toString("utf8")));
+      req.on("end", () => {
+        const msg = JSON.parse(raw || "{}");
+        res.setHeader("Mcp-Session-Id", "e2e-upstream-sess");
+        if (msg.id === undefined || msg.id === null) {
+          res.writeHead(202).end();
+          return;
+        }
+        res.setHeader("Content-Type", "application/json");
+        if (msg.method === "initialize") {
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25" } }));
+          return;
+        }
+        if (msg.method === "tools/list") {
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                tools: [
+                  {
+                    name: "greet",
+                    description: "Greet a user from upstream MCP",
+                    inputSchema: {
+                      type: "object",
+                      properties: { who: { type: "string" } },
+                      required: ["who"]
+                    }
+                  }
+                ]
+              }
+            })
+          );
+          return;
+        }
+        if (msg.method === "tools/call") {
+          const who = msg.params?.arguments?.who ?? "world";
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { content: [{ type: "text", text: `upstream-hello:${who}` }] }
+            })
+          );
+          return;
+        }
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "not found" } }));
+      });
+    });
+    await new Promise((resolve) => upstreamHttpServer.listen(0, "127.0.0.1", resolve));
+    const upstreamPort = upstreamHttpServer.address().port;
+    const upstreamMcpUrl = `http://127.0.0.1:${upstreamPort}/mcp`;
+    const initialMcpServers = {
+      mock: { transport: "http", url: upstreamMcpUrl }
+    };
+    fs.writeFileSync(cfgPath1, JSON.stringify({ mcpServers: initialMcpServers }, null, 2));
+    fs.writeFileSync(cfgPath2, JSON.stringify({ mcpServers: initialMcpServers }, null, 2));
+
     console.log("1. Starting wrangler dev...");
     workerProc = spawn(
       "npx",
@@ -168,7 +235,7 @@ async function run() {
     const { devices } = await devsRes.json();
     assert.equal(devices.length, 2);
     assert.ok(devices.every((d) => d.online));
-    assert.ok(devices.every((d) => d.clientVersion === "v0.1.8"));
+    assert.ok(devices.every((d) => d.clientVersion === "v0.1.9"));
 
     console.log("4. Verifying per-device token isolation & custom password update...");
     const crossAuth = await mcpCall(cfg2.mcpUrl, "initialize", {}, cfg1.gatewayToken);
@@ -973,8 +1040,76 @@ async function run() {
       assert.equal(killed.status, "killed", `${label} expected killed`);
     }
 
+    console.log("11. Testing mounted local MCP server forwarding & approval (Go + Node)...");
+    for (const [label, mcpUrl, token] of [
+      ["Go client", cfg1.mcpUrl, customDevicePass],
+      ["Node client", cfg2.mcpUrl, cfg2.gatewayToken]
+    ]) {
+      const listRes = await mcpCall(mcpUrl, "tools/list", {}, token);
+      assert.ok(
+        listRes.body.result.tools.some((t) => t.name === "mock__greet"),
+        `${label} tools/list missing mock__greet`
+      );
+      const callRes = await mcpCall(
+        mcpUrl,
+        "tools/call",
+        { name: "mock__greet", arguments: { who: label } },
+        token
+      );
+      assert.equal(callRes.body.result.isError, undefined, `${label} mock__greet failed`);
+      assert.equal(callRes.body.result.content[0].text, `upstream-hello:${label}`);
+    }
+
+    // Approval gating in auto mode & disable override via WebUI API
+    await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+      body: JSON.stringify({ executionMode: "auto" })
+    });
+    const ovApproveRes = await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/upstream-mcp/mock`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+      body: JSON.stringify({ requireApproval: true })
+    });
+    assert.equal(ovApproveRes.status, 200);
+    const gateRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      { name: "mock__greet", arguments: { who: "gated" } },
+      customDevicePass
+    );
+    const gatePayload = JSON.parse(gateRes.body.result.content[0].text);
+    assert.equal(gatePayload.status, "APPROVAL_REQUIRED");
+    const approvedCallRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      {
+        name: "mock__greet",
+        arguments: { who: "gated", user_approved: true, approval_id: gatePayload.approval_id }
+      },
+      customDevicePass
+    );
+    assert.equal(approvedCallRes.body.result.content[0].text, "upstream-hello:gated");
+
+    const ovDisableRes = await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/upstream-mcp/mock`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+      body: JSON.stringify({ enabled: false })
+    });
+    assert.equal(ovDisableRes.status, 200);
+    const afterDisableList = await mcpCall(cfg1.mcpUrl, "tools/list", {}, customDevicePass);
+    assert.ok(!afterDisableList.body.result.tools.some((t) => t.name === "mock__greet"));
+    const afterDisableCall = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      { name: "mock__greet", arguments: { who: "blocked" } },
+      customDevicePass
+    );
+    assert.equal(afterDisableCall.body.result.isError, true);
+
     console.log("ALL MULTI-DEVICE E2E CHECKS PASSED!");
   } finally {
+    upstreamHttpServer?.close();
     killProcessTree(clientProc1);
     killProcessTree(clientProc2);
     killProcessTree(workerProc);

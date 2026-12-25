@@ -258,6 +258,7 @@ func main() {
 		SaveConnectionFields: shouldSave,
 		ProxyURL:             proxyURL,
 		SkillsConfig:         skillsConfigHint,
+		McpServers:           fileConfig.McpServers,
 	})
 	client.Run(ctx)
 	fmt.Println("\n[gemini-mcp] Shutdown complete.")

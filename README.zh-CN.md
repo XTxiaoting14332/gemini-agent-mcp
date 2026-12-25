@@ -151,6 +151,27 @@ gemini-mcp init --url https://your-gateway.example.com --token <CLIENT_TOKEN> --
 
 在代理环境下，客户端会自动遵循 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` 环境变量及 Windows 系统代理，也支持通过 `--proxy <url>` 显式指定（如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:1080`，或使用 `--proxy direct` 强制直连）。
 
+#### 挂载其他本地 MCP Server（`mcpServers`）
+
+在 `~/.gemini-mcp/config.json` 中添加 `mcpServers` 即可把本机其他 `stdio` 或本地 HTTP（Streamable HTTP / SSE）MCP Server 统一聚合转发给 Gemini（工具名自动加前缀 `<server>__<tool>`，并可在 WebUI「工作区」页启停或开启 `auto` 模式审批）：
+
+```json
+{
+  "mcpServers": {
+    "sqlite": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-sqlite", "/path/to/db.sqlite"],
+      "requireApproval": true
+    },
+    "local-tool": {
+      "transport": "http",
+      "url": "http://127.0.0.1:9000/mcp"
+    }
+  }
+}
+```
+
 ## Gemini 侧 MCP 配置
 
 ### Gemini Web（`gemini.google.com`）

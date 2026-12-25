@@ -17,6 +17,7 @@ import (
 	"github.com/gemini-mcp/client-go/internal/config"
 	"github.com/gemini-mcp/client-go/internal/protocol"
 	"github.com/gemini-mcp/client-go/internal/tools"
+	"github.com/gemini-mcp/client-go/internal/upstream"
 	"github.com/gorilla/websocket"
 )
 
@@ -29,11 +30,14 @@ type Options struct {
 	SaveConnectionFields bool
 	ProxyURL             string
 	SkillsConfig         *protocol.SkillsConfigHint
+	McpServers           map[string]config.UpstreamServerConfig
 }
 
 type Client struct {
-	opts    Options
-	writeMu sync.Mutex
+	opts         Options
+	writeMu      sync.Mutex
+	activeConnMu sync.Mutex
+	activeConn   *websocket.Conn
 }
 
 func NewClient(opts Options) *Client {
@@ -102,6 +106,7 @@ func (c *Client) persistAssigned(assigned protocol.DeviceAssignedPayload) {
 		EnableSkills:       existing.EnableSkills,
 		AutoDiscoverSkills: existing.AutoDiscoverSkills,
 		SkillsDirs:         existing.SkillsDirs,
+		McpServers:         existing.McpServers,
 		UpdatedAt:          time.Now().UTC().Format(time.RFC3339),
 	}
 	if c.opts.SaveConnectionFields && c.opts.ProxyURL != "" {
@@ -114,6 +119,32 @@ func (c *Client) persistAssigned(assigned protocol.DeviceAssignedPayload) {
 
 func (c *Client) Run(ctx context.Context) {
 	defer tools.KillAllBackgroundJobs()
+	upstreamMgr := upstream.NewManager(c.opts.McpServers)
+	defer upstreamMgr.Close()
+	if upstreamMgr.HasServers() {
+		initCtx, cancelInit := context.WithTimeout(ctx, 15*time.Second)
+		snaps := upstreamMgr.RefreshAll(initCtx)
+		cancelInit()
+		for _, s := range snaps {
+			if s.Status == "connected" {
+				fmt.Printf("[gemini-mcp] Upstream MCP %q (%s): %d tool(s)\n", s.Name, s.Transport, len(s.Tools))
+			} else if s.Status == "error" {
+				fmt.Fprintf(os.Stderr, "[gemini-mcp] Upstream MCP %q (%s) error: %s\n", s.Name, s.Transport, s.Error)
+			}
+		}
+	}
+	upstreamMgr.SetOnToolsChanged(func(snaps []protocol.UpstreamServerSnapshot) {
+		c.activeConnMu.Lock()
+		ac := c.activeConn
+		c.activeConnMu.Unlock()
+		if ac != nil {
+			_ = c.writeJSON(ac, protocol.UpstreamToolsUpdatedPayload{
+				Type:    "upstream_tools_updated",
+				Servers: snaps,
+			})
+		}
+	})
+
 	backoff := 1 * time.Second
 	const heartbeatReadTimeout = 75 * time.Second
 
@@ -173,21 +204,26 @@ func (c *Client) Run(ctx context.Context) {
 
 		hostname, _ := os.Hostname()
 		hello := protocol.ClientHelloPayload{
-			Type:          "client_hello",
-			DeviceID:      c.opts.DeviceID,
-			Name:          c.opts.Name,
-			Hostname:      hostname,
-			Platform:      runtime.GOOS,
-			Arch:          runtime.GOARCH,
-			NodeVersion:   runtime.Version(),
-			ClientVersion: protocol.ClientVersion,
-			PID:           os.Getpid(),
-			SkillsConfig:  c.opts.SkillsConfig,
+			Type:            "client_hello",
+			DeviceID:        c.opts.DeviceID,
+			Name:            c.opts.Name,
+			Hostname:        hostname,
+			Platform:        runtime.GOOS,
+			Arch:            runtime.GOARCH,
+			NodeVersion:     runtime.Version(),
+			ClientVersion:   protocol.ClientVersion,
+			PID:             os.Getpid(),
+			SkillsConfig:    c.opts.SkillsConfig,
+			UpstreamServers: upstreamMgr.Snapshots(),
 		}
 		if err := c.writeJSON(conn, hello); err != nil {
 			_ = conn.Close()
 			continue
 		}
+
+		c.activeConnMu.Lock()
+		c.activeConn = conn
+		c.activeConnMu.Unlock()
 
 		sessionCtx, cancelSession := context.WithCancel(ctx)
 		go func() {
@@ -272,12 +308,57 @@ func (c *Client) Run(ctx context.Context) {
 				}
 				fmt.Printf("[gemini-mcp] -> %s (%s)\n", req.Tool, shortID)
 				go func(r protocol.ToolRequestPayload) {
+					if r.Tool == "refresh_upstream_mcp" {
+						refCtx, cancelRef := context.WithTimeout(ctx, 15*time.Second)
+						snaps := upstreamMgr.RefreshAll(refCtx)
+						cancelRef()
+						_ = c.writeJSON(conn, protocol.ToolResponsePayload{
+							Type:      "tool_response",
+							RequestID: r.RequestID,
+							OK:        true,
+							Result:    map[string]any{"servers": snaps},
+						})
+						return
+					}
+					if r.Tool == "call_upstream_tool" {
+						srvName, _ := r.Args["server"].(string)
+						toolName, _ := r.Args["tool"].(string)
+						toolArgs, _ := r.Args["arguments"].(map[string]any)
+						timeoutMs := r.CommandTimeoutMs
+						if timeoutMs < 30000 {
+							timeoutMs = 30000
+						}
+						callCtx, cancelCall := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+						res, err := upstreamMgr.CallTool(callCtx, srvName, toolName, toolArgs)
+						cancelCall()
+						if err != nil {
+							_ = c.writeJSON(conn, protocol.ToolResponsePayload{
+								Type:      "tool_response",
+								RequestID: r.RequestID,
+								OK:        false,
+								Error:     err.Error(),
+							})
+							return
+						}
+						_ = c.writeJSON(conn, protocol.ToolResponsePayload{
+							Type:      "tool_response",
+							RequestID: r.RequestID,
+							OK:        true,
+							Result:    res,
+						})
+						return
+					}
 					resp := tools.HandleToolRequest(r)
 					_ = c.writeJSON(conn, resp)
 				}(req)
 			}
 		}
 
+		c.activeConnMu.Lock()
+		if c.activeConn == conn {
+			c.activeConn = nil
+		}
+		c.activeConnMu.Unlock()
 		cancelSession()
 		_ = conn.Close()
 

@@ -10,6 +10,8 @@ import type {
   SkillsState,
   SystemStatus,
   TodoListState,
+  UpstreamMcpState,
+  UpstreamServerOverride,
   Workspace
 } from "@gemini-mcp/shared";
 
@@ -176,7 +178,28 @@ export const api = {
   rescanSkills: (deviceId: string) =>
     requestJson<SkillsState>(`${devBase(deviceId)}/skills/rescan`, {
       method: "POST"
-    })
+    }),
+
+  getUpstreamMcp: (deviceId: string) =>
+    requestJson<UpstreamMcpState>(`${devBase(deviceId)}/upstream-mcp`),
+
+  refreshUpstreamMcp: (deviceId: string) =>
+    requestJson<UpstreamMcpState>(`${devBase(deviceId)}/upstream-mcp/refresh`, {
+      method: "POST"
+    }),
+
+  updateUpstreamOverride: (
+    deviceId: string,
+    serverName: string,
+    patch: UpstreamServerOverride
+  ) =>
+    requestJson<UpstreamMcpState>(
+      `${devBase(deviceId)}/upstream-mcp/${encodeURIComponent(serverName)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch)
+      }
+    )
 };
 
 export function formatRelativeTime(ts: number, lang: "zh" | "en" = "en"): string {

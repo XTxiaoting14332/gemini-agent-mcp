@@ -40,19 +40,42 @@ type SkillsConfigHint struct {
 }
 
 // ClientVersion can be overridden via -ldflags at build time.
-var ClientVersion = "v0.1.8"
+var ClientVersion = "v0.1.9"
+
+type UpstreamToolSummary struct {
+	Name         string         `json:"name"`
+	OriginalName string         `json:"originalName"`
+	Description  string         `json:"description"`
+	InputSchema  map[string]any `json:"inputSchema"`
+}
+
+type UpstreamServerSnapshot struct {
+	Name            string                `json:"name"`
+	Transport       string                `json:"transport"`
+	Enabled         bool                  `json:"enabled"`
+	RequireApproval bool                  `json:"requireApproval"`
+	Status          string                `json:"status"`
+	Error           string                `json:"error,omitempty"`
+	Tools           []UpstreamToolSummary `json:"tools"`
+}
+
+type UpstreamToolsUpdatedPayload struct {
+	Type    string                   `json:"type"`
+	Servers []UpstreamServerSnapshot `json:"servers"`
+}
 
 type ClientHelloPayload struct {
-	Type          string            `json:"type"`
-	DeviceID      string            `json:"deviceId"`
-	Name          string            `json:"name"`
-	Hostname      string            `json:"hostname"`
-	Platform      string            `json:"platform"`
-	Arch          string            `json:"arch"`
-	NodeVersion   string            `json:"nodeVersion"`
-	ClientVersion string            `json:"clientVersion,omitempty"`
-	PID           int               `json:"pid"`
-	SkillsConfig  *SkillsConfigHint `json:"skillsConfig,omitempty"`
+	Type            string                   `json:"type"`
+	DeviceID        string                   `json:"deviceId"`
+	Name            string                   `json:"name"`
+	Hostname        string                   `json:"hostname"`
+	Platform        string                   `json:"platform"`
+	Arch            string                   `json:"arch"`
+	NodeVersion     string                   `json:"nodeVersion"`
+	ClientVersion   string                   `json:"clientVersion,omitempty"`
+	PID             int                      `json:"pid"`
+	SkillsConfig    *SkillsConfigHint        `json:"skillsConfig,omitempty"`
+	UpstreamServers []UpstreamServerSnapshot `json:"upstreamServers,omitempty"`
 }
 
 type DeviceAssignedPayload struct {

@@ -1,7 +1,9 @@
 import {
   MCP_TOOLS,
   assessCommandRisk,
+  type McpToolDefinition,
   type SkillsState,
+  type UpstreamMcpState,
   type Workspace
 } from "@gemini-mcp/shared";
 import { constantTimeEquals } from "./auth.js";
@@ -117,6 +119,60 @@ function mcpToolResult(payload: unknown): McpToolCallResult {
     }
   }
   return mcpTextResult(payload);
+}
+
+const BUILT_IN_TOOL_NAMES = new Set(MCP_TOOLS.map((t) => t.name));
+
+function buildUpstreamToolDefinitions(state: UpstreamMcpState): McpToolDefinition[] {
+  const seen = new Set<string>(BUILT_IN_TOOL_NAMES);
+  const defs: McpToolDefinition[] = [];
+  for (const srv of state.servers) {
+    if (!srv.enabled) continue;
+    for (const tool of srv.tools) {
+      if (seen.has(tool.name)) continue;
+      seen.add(tool.name);
+      const baseSchema =
+        tool.inputSchema && typeof tool.inputSchema === "object"
+          ? { ...tool.inputSchema }
+          : { type: "object", properties: {} };
+      if (srv.requireApproval) {
+        const props =
+          baseSchema.properties && typeof baseSchema.properties === "object"
+            ? { ...(baseSchema.properties as Record<string, unknown>) }
+            : {};
+        props.user_approved = {
+          type: "boolean",
+          description: "Set to true ONLY after the user explicitly replied '允许' in the conversation."
+        };
+        props.approval_id = {
+          type: "string",
+          description: "Approval ID returned by the prior APPROVAL_REQUIRED response."
+        };
+        baseSchema.properties = props;
+      }
+      defs.push({
+        name: tool.name,
+        description: srv.requireApproval
+          ? `${tool.description} (Requires user approval in 'auto' mode.)`
+          : tool.description,
+        inputSchema: baseSchema
+      });
+    }
+  }
+  return defs;
+}
+
+function formatUpstreamToolResult(payload: unknown): McpToolCallResult {
+  if (payload && typeof payload === "object") {
+    const rec = payload as Record<string, unknown>;
+    if (Array.isArray(rec.content)) {
+      return {
+        content: rec.content as McpContentBlock[],
+        ...(rec.isError === true ? { isError: true } : {})
+      };
+    }
+  }
+  return mcpToolResult(payload);
 }
 
 function extractGatewayToken(request: Request, headerName: string): string | null {
@@ -618,6 +674,75 @@ async function handleToolCall(
   ]);
 
   if (!knownRemoteTools.has(name)) {
+    const upstreamState = JSON.parse(await hub.getUpstreamMcpStateJson()) as UpstreamMcpState;
+    for (const srv of upstreamState.servers) {
+      if (!srv.enabled) continue;
+      const matched = srv.tools.find((t) => t.name === name);
+      if (!matched) continue;
+
+      const forwardArgs: Record<string, unknown> = { ...args };
+      const userApproved = forwardArgs.user_approved === true;
+      const approvalId =
+        typeof forwardArgs.approval_id === "string" ? forwardArgs.approval_id.trim() : "";
+      delete forwardArgs.user_approved;
+      delete forwardArgs.approval_id;
+
+      if (srv.requireApproval) {
+        const settings = await hub.getSettings(false);
+        if (settings.executionMode === "auto") {
+          const cmdLabel = `[MCP:${srv.name}] ${matched.originalName}(${JSON.stringify(forwardArgs).slice(0, 120)})`;
+          if (userApproved && approvalId) {
+            const pending = await hub.getCommandById(approvalId);
+            if (!pending) {
+              return mcpTextResult({ error: `Invalid approval_id '${approvalId}'` }, true);
+            }
+            if (pending.cwd !== `mcp://${srv.name}`) {
+              return mcpTextResult(
+                { error: "Approval mismatch: target MCP server differs from pending approval." },
+                true
+              );
+            }
+            if (pending.status === "rejected") {
+              return mcpTextResult(
+                { status: "REJECTED", error: "This tool call was already rejected by the user." },
+                true
+              );
+            }
+            const res = await hub.approveAndCallUpstreamTool(
+              approvalId,
+              srv.name,
+              matched.originalName,
+              forwardArgs
+            );
+            return formatUpstreamToolResult(res);
+          }
+
+          const pending = await hub.createPendingCommand({
+            workspaceId: null,
+            workspaceName: srv.name,
+            command: cmdLabel,
+            cwd: `mcp://${srv.name}`,
+            mode: "auto",
+            modelRisk: "moderate",
+            effectiveRisk: "moderate",
+            riskReason: `Upstream MCP server '${srv.name}' requires approval`
+          });
+          return mcpTextResult({
+            status: "APPROVAL_REQUIRED",
+            approval_id: pending.id,
+            command: pending.command,
+            cwd: pending.cwd,
+            effective_risk: pending.effectiveRisk,
+            risk_reason: pending.riskReason,
+            instruction_to_assistant: `STOP and ask the user in the chat before calling ${name}. Show the tool (${name}) and arguments (${JSON.stringify(forwardArgs)}). Ask the user to reply "允许" (Allow) or "拒绝" (Reject). Only if the user replies "允许", call ${name} again with the same arguments plus user_approved=true and approval_id="${pending.id}". If the user replies "拒绝", call reject_command with approval_id="${pending.id}".`
+          });
+        }
+      }
+
+      const res = await hub.callUpstreamTool(srv.name, matched.originalName, forwardArgs);
+      return formatUpstreamToolResult(res);
+    }
+
     throw new Error(`Unknown MCP tool: ${name}`);
   }
 
@@ -673,7 +798,7 @@ async function processSingleRpc(
         response: jsonRpcOk(id, {
           protocolVersion,
           capabilities: {
-            tools: { listChanged: false },
+            tools: { listChanged: true },
             resources: { subscribe: false, listChanged: false },
             prompts: { listChanged: false }
           },
@@ -691,7 +816,9 @@ async function processSingleRpc(
     }
 
     case "tools/list": {
-      return { response: jsonRpcOk(id, { tools: MCP_TOOLS }) };
+      const upstreamState = JSON.parse(await hub.getUpstreamMcpStateJson()) as UpstreamMcpState;
+      const upstreamDefs = buildUpstreamToolDefinitions(upstreamState);
+      return { response: jsonRpcOk(id, { tools: [...MCP_TOOLS, ...upstreamDefs] }) };
     }
 
     case "tools/call": {
@@ -734,6 +861,12 @@ async function processSingleRpc(
               name: "Local Agent Skills",
               description: "Read-only index of discovered local Agent Skills (SKILL.md)",
               mimeType: "application/json"
+            },
+            {
+              uri: "gemini-mcp://upstream-mcp",
+              name: "Mounted Local MCP Servers",
+              description: "Local stdio/HTTP MCP servers aggregated by the connected client",
+              mimeType: "application/json"
             }
           ]
         })
@@ -742,6 +875,36 @@ async function processSingleRpc(
 
     case "resources/read": {
       const uri = typeof req.params?.uri === "string" ? req.params.uri : "";
+      if (uri === "gemini-mcp://upstream-mcp") {
+        const state = JSON.parse(await hub.getUpstreamMcpStateJson()) as UpstreamMcpState;
+        return {
+          response: jsonRpcOk(id, {
+            contents: [
+              {
+                uri,
+                mimeType: "application/json",
+                text: JSON.stringify(
+                  {
+                    updatedAt: state.updatedAt,
+                    servers: state.servers.map((s) => ({
+                      name: s.name,
+                      transport: s.transport,
+                      enabled: s.enabled,
+                      requireApproval: s.requireApproval,
+                      status: s.status,
+                      error: s.error,
+                      toolCount: s.tools.length,
+                      tools: s.tools.map((t) => t.name)
+                    }))
+                  },
+                  null,
+                  2
+                )
+              }
+            ]
+          })
+        };
+      }
       if (uri === "gemini-mcp://workspaces") {
         const [workspaces, status] = await Promise.all([hub.listWorkspaces(), hub.getStatus()]);
         return {

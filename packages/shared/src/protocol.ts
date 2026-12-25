@@ -149,6 +149,41 @@ export interface SkillsState {
   index: SkillsIndexState;
 }
 
+export type UpstreamServerStatus = "connected" | "error" | "disabled" | "connecting";
+
+export interface UpstreamToolSummary {
+  name: string;
+  originalName: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface UpstreamServerSnapshot {
+  name: string;
+  transport: "stdio" | "http";
+  enabled: boolean;
+  requireApproval: boolean;
+  status: UpstreamServerStatus;
+  error?: string;
+  tools: UpstreamToolSummary[];
+}
+
+export interface UpstreamServerOverride {
+  enabled?: boolean;
+  requireApproval?: boolean;
+}
+
+export interface UpstreamMcpState {
+  servers: UpstreamServerSnapshot[];
+  overrides: Record<string, UpstreamServerOverride>;
+  updatedAt: number | null;
+}
+
+export interface UpstreamToolsUpdatedPayload {
+  type: "upstream_tools_updated";
+  servers: UpstreamServerSnapshot[];
+}
+
 export interface ClientHelloPayload {
   type: "client_hello";
   deviceId: string;
@@ -160,6 +195,7 @@ export interface ClientHelloPayload {
   clientVersion?: string;
   pid: number;
   skillsConfig?: Partial<SkillsConfig>;
+  upstreamServers?: UpstreamServerSnapshot[];
 }
 
 export interface DeviceAssignedPayload {
@@ -199,7 +235,10 @@ export interface ToolResponsePayload {
   };
 }
 
-export type WsClientMessage = ClientHelloPayload | ToolResponsePayload;
+export type WsClientMessage =
+  | ClientHelloPayload
+  | ToolResponsePayload
+  | UpstreamToolsUpdatedPayload;
 export type WsServerToClientMessage = ToolRequestPayload | DeviceAssignedPayload;
 
 export type TodoItemStatus = "pending" | "in_progress" | "completed" | "blocked";
@@ -228,7 +267,8 @@ export interface UiEvent {
     | "settings_updated"
     | "activity_created"
     | "todo_updated"
-    | "skills_updated";
+    | "skills_updated"
+    | "upstream_updated";
   payload: unknown;
 }
 

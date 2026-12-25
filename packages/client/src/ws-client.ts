@@ -7,11 +7,12 @@ import type {
   ToolRequestPayload,
   WsServerToClientMessage
 } from "@gemini-mcp/shared";
-import { loadConfigFile, saveConfigFile, type ClientConfig } from "./config.js";
+import { loadConfigFile, saveConfigFile, type ClientConfig, type UpstreamServerConfig } from "./config.js";
 import { killAllBackgroundJobs } from "./jobs.js";
 import { handleToolRequest } from "./tools.js";
+import { UpstreamMcpManager } from "./upstream.js";
 
-const CLIENT_VERSION = "v0.1.8";
+const CLIENT_VERSION = "v0.1.9";
 const HEARTBEAT_TIMEOUT_MS = 75_000;
 
 export interface RelayClientOptions {
@@ -22,6 +23,7 @@ export interface RelayClientOptions {
   configPath: string;
   saveConnectionFields: boolean;
   skillsConfig?: Partial<SkillsConfig>;
+  mcpServers?: Record<string, UpstreamServerConfig>;
 }
 
 export class RelayWsClient {
@@ -32,8 +34,16 @@ export class RelayWsClient {
   private backoffMs = 1000;
   private lastAssigned: DeviceAssignedPayload | null = null;
   private lastMessageAt = 0;
+  private readonly upstreamMgr: UpstreamMcpManager;
 
-  constructor(private readonly options: RelayClientOptions) {}
+  constructor(private readonly options: RelayClientOptions) {
+    this.upstreamMgr = new UpstreamMcpManager(options.mcpServers);
+    this.upstreamMgr.setOnToolsChanged((servers) => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ type: "upstream_tools_updated", servers }));
+      }
+    });
+  }
 
   private buildWsUrl(): string {
     const raw = this.options.url.trim().replace(/\/+$/, "");
@@ -75,6 +85,7 @@ export class RelayWsClient {
       this.ws.close(1000, "Client shutdown");
       this.ws = null;
     }
+    this.upstreamMgr.close();
     killAllBackgroundJobs();
   }
 
@@ -95,6 +106,7 @@ export class RelayWsClient {
       ...(existing.enableSkills !== undefined ? { enableSkills: existing.enableSkills } : {}),
       ...(existing.autoDiscoverSkills !== undefined ? { autoDiscoverSkills: existing.autoDiscoverSkills } : {}),
       ...(existing.skillsDirs !== undefined ? { skillsDirs: existing.skillsDirs } : {}),
+      ...(existing.mcpServers !== undefined ? { mcpServers: existing.mcpServers } : {}),
       updatedAt: new Date().toISOString()
     };
     saveConfigFile(this.options.configPath, nextConfig);
@@ -118,10 +130,17 @@ export class RelayWsClient {
     });
     this.ws = ws;
 
-    ws.on("open", () => {
+    ws.on("open", async () => {
       this.backoffMs = 1000;
       this.lastMessageAt = Date.now();
       console.log("[gemini-mcp-client] WebSocket connected. Performing handshake...");
+
+      const upstreamServers = this.upstreamMgr.hasServers()
+        ? await this.upstreamMgr.refreshAll()
+        : undefined;
+      if (ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
 
       const hello: ClientHelloPayload = {
         type: "client_hello",
@@ -133,7 +152,8 @@ export class RelayWsClient {
         nodeVersion: process.version,
         clientVersion: CLIENT_VERSION,
         pid: process.pid,
-        ...(this.options.skillsConfig ? { skillsConfig: this.options.skillsConfig } : {})
+        ...(this.options.skillsConfig ? { skillsConfig: this.options.skillsConfig } : {}),
+        ...(upstreamServers ? { upstreamServers } : {})
       };
       ws.send(JSON.stringify(hello));
 
@@ -187,6 +207,53 @@ export class RelayWsClient {
       if (parsed.type === "tool_request") {
         const req = parsed as ToolRequestPayload;
         console.log(`[gemini-mcp-client] -> ${req.tool} (${req.requestId.slice(0, 8)})`);
+        if (req.tool === "refresh_upstream_mcp") {
+          const servers = await this.upstreamMgr.refreshAll();
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: "tool_response",
+                requestId: req.requestId,
+                ok: true,
+                result: { servers }
+              })
+            );
+          }
+          return;
+        }
+        if (req.tool === "call_upstream_tool") {
+          try {
+            const server = typeof req.args.server === "string" ? req.args.server : "";
+            const tool = typeof req.args.tool === "string" ? req.args.tool : "";
+            const args =
+              req.args.arguments && typeof req.args.arguments === "object"
+                ? (req.args.arguments as Record<string, unknown>)
+                : {};
+            const result = await this.upstreamMgr.callTool(server, tool, args);
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: "tool_response",
+                  requestId: req.requestId,
+                  ok: true,
+                  result
+                })
+              );
+            }
+          } catch (err) {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: "tool_response",
+                  requestId: req.requestId,
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err)
+                })
+              );
+            }
+          }
+          return;
+        }
         const response = await handleToolRequest(req);
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify(response));
