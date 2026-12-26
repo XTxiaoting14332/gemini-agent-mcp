@@ -96,11 +96,14 @@ export default function App() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const lastGlobalLoadRef = useRef<number>(0);
+  const lastDevicePresenceRef = useRef<string>("");
 
   const activeDevice = devices.find((d) => d.deviceId === activeDeviceId) ?? devices[0] ?? null;
   const effectiveDeviceId = activeDevice?.deviceId ?? "";
 
   const loadGlobal = useCallback(async () => {
+    lastGlobalLoadRef.current = Date.now();
     const [devRes, gCfg] = await Promise.all([
       api.listDevices(),
       api.getGlobalSettings(false)
@@ -186,20 +189,44 @@ export default function App() {
     if (!authenticated) return;
     loadGlobal().catch(() => {});
     const timer = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
       loadGlobal().catch(() => {});
-    }, 10_000);
-    return () => clearInterval(timer);
+    }, 60_000);
+    const onVisibilityChange = () => {
+      if (
+        document.visibilityState === "visible" &&
+        Date.now() - lastGlobalLoadRef.current >= 15_000
+      ) {
+        loadGlobal().catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [authenticated, loadGlobal]);
 
   useEffect(() => {
-    if (!authenticated || !effectiveDeviceId) {
+    if (!authenticated) {
+      return;
+    }
+    if (!effectiveDeviceId) {
+      loadDeviceData("").catch(() => {});
       return;
     }
 
-    loadDeviceData(effectiveDeviceId).catch(() => {});
-
     let closed = false;
+    let snapshotReceived = false;
+    let fallbackTriggered = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const triggerFallbackLoad = () => {
+      if (!snapshotReceived && !fallbackTriggered && !closed) {
+        fallbackTriggered = true;
+        loadDeviceData(effectiveDeviceId).catch(() => {});
+      }
+    };
 
     const connectUiWs = () => {
       if (closed) return;
@@ -218,8 +245,10 @@ export default function App() {
         }
 
         if (parsed.type === "snapshot") {
+          snapshotReceived = true;
           const snap = parsed.payload as {
             status: SystemStatus;
+            settings?: PublicSettings;
             workspaces: Workspace[];
             diffs: DiffRecord[];
             commands: CommandRecord[];
@@ -228,7 +257,16 @@ export default function App() {
             skills?: SkillsState;
             upstreamMcp?: UpstreamMcpState;
           };
+          lastDevicePresenceRef.current = `${snap.status.deviceId}:${snap.status.online}:${snap.status.client?.name ?? ""}:${snap.status.client?.clientVersion ?? ""}`;
           setStatus(snap.status);
+          if (snap.settings) {
+            const incoming = snap.settings;
+            setSettings((prev) =>
+              prev && prev.deviceId === incoming.deviceId && prev.gatewayTokenFull
+                ? { ...incoming, gatewayTokenFull: prev.gatewayTokenFull }
+                : incoming
+            );
+          }
           setWorkspaces(snap.workspaces);
           setDiffs(snap.diffs);
           setCommands(snap.commands);
@@ -237,8 +275,14 @@ export default function App() {
           if (snap.skills) setSkills(snap.skills);
           if (snap.upstreamMcp) setUpstreamMcp(snap.upstreamMcp);
         } else if (parsed.type === "status_changed") {
-          setStatus(parsed.payload as SystemStatus);
-          loadGlobal().catch(() => {});
+          const nextStatus = parsed.payload as SystemStatus;
+          const nextPresence = `${nextStatus.deviceId}:${nextStatus.online}:${nextStatus.client?.name ?? ""}:${nextStatus.client?.clientVersion ?? ""}`;
+          const prevPresence = lastDevicePresenceRef.current;
+          lastDevicePresenceRef.current = nextPresence;
+          setStatus(nextStatus);
+          if (prevPresence && prevPresence !== nextPresence) {
+            loadGlobal().catch(() => {});
+          }
         } else if (parsed.type === "workspace_updated") {
           setWorkspaces(parsed.payload as Workspace[]);
         } else if (parsed.type === "diff_created") {
@@ -246,6 +290,14 @@ export default function App() {
           setDiffs((prev) => [item, ...prev.filter((d) => d.id !== item.id)].slice(0, 100));
         } else if (parsed.type === "diffs_updated") {
           setDiffs(parsed.payload as DiffRecord[]);
+        } else if (parsed.type === "diffs_snapshots_expired") {
+          const payload = parsed.payload as { ids?: string[] };
+          if (Array.isArray(payload?.ids) && payload.ids.length > 0) {
+            const expired = new Set(payload.ids);
+            setDiffs((prev) =>
+              prev.map((d) => (expired.has(d.id) ? { ...d, canRevert: false } : d))
+            );
+          }
         } else if (parsed.type === "command_updated") {
           const item = parsed.payload as CommandRecord;
           setCommands((prev) => {
@@ -272,7 +324,12 @@ export default function App() {
         }
       };
 
+      ws.onerror = () => {
+        triggerFallbackLoad();
+      };
+
       ws.onclose = () => {
+        triggerFallbackLoad();
         if (!closed) {
           reconnectTimer = setTimeout(connectUiWs, 3000);
         }

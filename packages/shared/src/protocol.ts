@@ -262,6 +262,7 @@ export interface UiEvent {
     | "status_changed"
     | "diff_created"
     | "diffs_updated"
+    | "diffs_snapshots_expired"
     | "command_updated"
     | "workspace_updated"
     | "settings_updated"

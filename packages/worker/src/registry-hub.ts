@@ -38,35 +38,26 @@ function mapDeviceRow(row: DeviceRow): DeviceSummary {
   };
 }
 
+const SCHEMA_VERSION = 1;
+
 export class RegistryHub extends DurableObject<Env> {
+  private settingsCache = new Map<string, string>();
+  private devicesCache: DeviceSummary[] | null = null;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ctx.blockConcurrencyWhile(async () => {
-      this.ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS global_settings (
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS devices (
-          device_id TEXT PRIMARY KEY,
-          name TEXT NOT NULL,
-          hostname TEXT NOT NULL DEFAULT '',
-          platform TEXT NOT NULL DEFAULT '',
-          arch TEXT NOT NULL DEFAULT '',
-          node_version TEXT NOT NULL DEFAULT '',
-          online INTEGER NOT NULL DEFAULT 0,
-          connected_at INTEGER,
-          last_seen_at INTEGER,
-          created_at INTEGER NOT NULL,
-          client_version TEXT
-        );
-      `);
-
+      let settingsTableReady = false;
       try {
-        this.ctx.storage.sql.exec("ALTER TABLE devices ADD COLUMN client_version TEXT");
+        this.loadSettingsCache();
+        settingsTableReady = true;
       } catch {
-        // column already exists on migrated Durable Objects
+        // Fresh Durable Object: global_settings table does not exist yet
+      }
+      if (!settingsTableReady || Number(this.settingsCache.get("schema_version") ?? "0") < SCHEMA_VERSION) {
+        this.initSchema();
+        this.loadSettingsCache();
+        this.setSetting("schema_version", String(SCHEMA_VERSION));
       }
 
       if (!this.getSetting("clientToken")) {
@@ -85,19 +76,59 @@ export class RegistryHub extends DurableObject<Env> {
     });
   }
 
-  private getSetting(key: string): string | null {
+  private initSchema(): void {
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS global_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS devices (
+        device_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        hostname TEXT NOT NULL DEFAULT '',
+        platform TEXT NOT NULL DEFAULT '',
+        arch TEXT NOT NULL DEFAULT '',
+        node_version TEXT NOT NULL DEFAULT '',
+        online INTEGER NOT NULL DEFAULT 0,
+        connected_at INTEGER,
+        last_seen_at INTEGER,
+        created_at INTEGER NOT NULL,
+        client_version TEXT
+      );
+    `);
+
+    try {
+      this.ctx.storage.sql.exec("ALTER TABLE devices ADD COLUMN client_version TEXT");
+    } catch {
+      // column already exists on migrated Durable Objects
+    }
+  }
+
+  private loadSettingsCache(): void {
     const rows = this.ctx.storage.sql
-      .exec<GlobalSettingRow>("SELECT key, value FROM global_settings WHERE key = ?", key)
+      .exec<GlobalSettingRow>("SELECT key, value FROM global_settings")
       .toArray();
-    return rows[0]?.value ?? null;
+    this.settingsCache.clear();
+    for (const row of rows) {
+      this.settingsCache.set(row.key, row.value);
+    }
+  }
+
+  private getSetting(key: string): string | null {
+    return this.settingsCache.get(key) ?? null;
   }
 
   private setSetting(key: string, value: string): void {
+    if (this.settingsCache.get(key) === value) {
+      return;
+    }
     this.ctx.storage.sql.exec(
       "INSERT INTO global_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       key,
       value
     );
+    this.settingsCache.set(key, value);
   }
 
   async isPasswordConfigured(): Promise<boolean> {
@@ -167,9 +198,7 @@ export class RegistryHub extends DurableObject<Env> {
   async getGlobalSettings(includeSecret = false): Promise<GlobalSettings> {
     const clientToken = await this.getClientToken();
     const updatedRaw = this.getSetting("passwordUpdatedAt");
-    const deviceCount = this.ctx.storage.sql
-      .exec<{ c: number }>("SELECT COUNT(*) AS c FROM devices")
-      .one().c;
+    const deviceCount = (await this.listDevices()).length;
 
     return {
       clientTokenPreview: maskToken(clientToken),
@@ -224,6 +253,8 @@ export class RegistryHub extends DurableObject<Env> {
       now
     );
 
+    this.devicesCache = null;
+
     const row = this.ctx.storage.sql
       .exec<DeviceRow>("SELECT * FROM devices WHERE device_id = ?", input.deviceId)
       .one();
@@ -236,15 +267,20 @@ export class RegistryHub extends DurableObject<Env> {
       Date.now(),
       deviceId
     );
+    this.devicesCache = null;
   }
 
   async listDevices(): Promise<DeviceSummary[]> {
+    if (this.devicesCache !== null) {
+      return this.devicesCache;
+    }
     const rows = this.ctx.storage.sql
       .exec<DeviceRow>(
         "SELECT * FROM devices ORDER BY online DESC, last_seen_at DESC, created_at DESC"
       )
       .toArray();
-    return rows.map(mapDeviceRow);
+    this.devicesCache = rows.map(mapDeviceRow);
+    return this.devicesCache;
   }
 
   async deleteDevice(deviceId: string): Promise<boolean> {
@@ -255,6 +291,7 @@ export class RegistryHub extends DurableObject<Env> {
       return false;
     }
     this.ctx.storage.sql.exec("DELETE FROM devices WHERE device_id = ?", deviceId);
+    this.devicesCache = null;
     return true;
   }
 }

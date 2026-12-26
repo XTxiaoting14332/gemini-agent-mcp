@@ -104,10 +104,15 @@ interface PendingCall {
   timer: ReturnType<typeof setTimeout>;
 }
 
+const SCHEMA_VERSION = 1;
 const MAX_OUTPUT_CHARS = 32_000;
 const MAX_SNAPSHOT_BYTES = 256 * 1024;
 const MAX_SNAPSHOTS_PER_FILE = 5;
 const MAX_SNAPSHOTS_PER_DEVICE = 30;
+const MAX_ACTIVITY_ITEMS = 100;
+const MAX_DIFF_HISTORY = 200;
+const MAX_COMMAND_HISTORY = 200;
+const PRUNE_BATCH_INTERVAL = 25;
 const MAX_TODO_ITEMS = 50;
 const TODO_GATE_WINDOW_MS = 15 * 60 * 1000;
 const MAX_SKILLS_CUSTOM_PATHS = 20;
@@ -201,12 +206,35 @@ function mapActivityRow(row: ActivityRow): ActivityRecord {
 
 export class RelayHub extends DurableObject<Env> {
   private pendingCalls = new Map<string, PendingCall>();
+  private settingsCache = new Map<string, string>();
+  private workspacesCache: Workspace[] | null = null;
+  private countsCache: {
+    diffCount: number;
+    commandCount: number;
+    pendingApprovalCount: number;
+  } | null = null;
+  private activeRevertSnapshotCount: number | null = null;
+  private activitiesBuffer: ActivityRecord[] = [];
+  private untrackedMutations: number[] = [];
+  private diffInsertsSincePrune = 0;
+  private commandInsertsSincePrune = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.ctx.blockConcurrencyWhile(async () => {
-      this.initSchema();
+      let settingsTableReady = false;
+      try {
+        this.loadSettingsCache();
+        settingsTableReady = true;
+      } catch {
+        // Fresh Durable Object: settings table does not exist yet
+      }
+      if (!settingsTableReady || Number(this.settingsCache.get("schema_version") ?? "0") < SCHEMA_VERSION) {
+        this.initSchema();
+        this.loadSettingsCache();
+        this.setSetting("schema_version", String(SCHEMA_VERSION));
+      }
       this.seedDefaultSettings();
     });
   }
@@ -298,19 +326,30 @@ export class RelayHub extends DurableObject<Env> {
     );
   }
 
-  private getSetting(key: string): string | null {
+  private loadSettingsCache(): void {
     const rows = this.ctx.storage.sql
-      .exec<SettingRow>("SELECT key, value FROM settings WHERE key = ?", key)
+      .exec<SettingRow>("SELECT key, value FROM settings")
       .toArray();
-    return rows[0]?.value ?? null;
+    this.settingsCache.clear();
+    for (const row of rows) {
+      this.settingsCache.set(row.key, row.value);
+    }
+  }
+
+  private getSetting(key: string): string | null {
+    return this.settingsCache.get(key) ?? null;
   }
 
   private setSetting(key: string, value: string): void {
+    if (this.settingsCache.get(key) === value) {
+      return;
+    }
     this.ctx.storage.sql.exec(
       "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       key,
       value
     );
+    this.settingsCache.set(key, value);
   }
 
   private seedDefaultSettings(): void {
@@ -405,19 +444,10 @@ export class RelayHub extends DurableObject<Env> {
       status,
       createdAt: Date.now()
     };
-    this.ctx.storage.sql.exec(
-      "INSERT INTO activities (id, type, title, detail, status, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      record.id,
-      record.type,
-      record.title,
-      record.detail,
-      record.status,
-      record.createdAt
-    );
-    // Keep most recent 300 activity rows
-    this.ctx.storage.sql.exec(
-      "DELETE FROM activities WHERE id NOT IN (SELECT id FROM activities ORDER BY created_at DESC LIMIT 300)"
-    );
+    this.activitiesBuffer.unshift(record);
+    if (this.activitiesBuffer.length > MAX_ACTIVITY_ITEMS) {
+      this.activitiesBuffer.length = MAX_ACTIVITY_ITEMS;
+    }
     this.broadcastUi({ type: "activity_created", payload: record });
     return record;
   }
@@ -483,10 +513,11 @@ export class RelayHub extends DurableObject<Env> {
       this.ctx.acceptWebSocket(serverSocket, ["ui"]);
       const snapshot = {
         status: await this.getStatus(deviceId),
+        settings: await this.getSettings(false, deviceId),
         workspaces: await this.listWorkspaces(),
-        diffs: await this.listDiffs(50),
-        commands: await this.listCommands(50),
-        activities: await this.listActivities(50),
+        diffs: await this.listDiffs(100),
+        commands: await this.listCommands(100),
+        activities: await this.listActivities(100),
         todoList: await this.getTodoList(),
         skills: await this.getSkillsState(),
         upstreamMcp: await this.getUpstreamMcpState()
@@ -778,7 +809,7 @@ export class RelayHub extends DurableObject<Env> {
     if (input.action === "clear") {
       const cleared: TodoListState = { title: "", items: [], updatedAt: Date.now() };
       this.setSetting("todo_list", JSON.stringify(cleared));
-      this.setSetting("untracked_mutations", "[]");
+      this.untrackedMutations = [];
       this.addActivity("settings", "Todo list cleared", "Cleared active task checklist", "info");
       this.broadcastUi({ type: "todo_updated", payload: cleared });
       return cleared;
@@ -807,7 +838,7 @@ export class RelayHub extends DurableObject<Env> {
         updatedAt: Date.now()
       };
       this.setSetting("todo_list", JSON.stringify(nextState));
-      this.setSetting("untracked_mutations", "[]");
+      this.untrackedMutations = [];
       this.addActivity(
         "settings",
         `Task plan set (${normalized.length} steps)`,
@@ -878,36 +909,20 @@ export class RelayHub extends DurableObject<Env> {
   async checkAndRecordTodoGate(): Promise<{ allowed: boolean; recentMutations: number }> {
     const todo = await this.getTodoList();
     if (todo.items.length > 0) {
-      if (this.getSetting("untracked_mutations") !== "[]") {
-        this.setSetting("untracked_mutations", "[]");
-      }
+      this.untrackedMutations = [];
       return { allowed: true, recentMutations: 0 };
     }
 
     const now = Date.now();
-    let recent: number[] = [];
-    const raw = this.getSetting("untracked_mutations");
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          recent = parsed.filter(
-            (ts): ts is number => typeof ts === "number" && now - ts < TODO_GATE_WINDOW_MS
-          );
-        }
-      } catch {
-        recent = [];
-      }
-    }
+    const recent = this.untrackedMutations.filter((ts) => now - ts < TODO_GATE_WINDOW_MS);
 
     if (recent.length >= 2) {
-      this.setSetting("untracked_mutations", JSON.stringify(recent.slice(-10)));
+      this.untrackedMutations = recent.slice(-10);
       return { allowed: false, recentMutations: recent.length };
     }
 
-    const updated = [...recent, now].slice(-10);
-    this.setSetting("untracked_mutations", JSON.stringify(updated));
-    return { allowed: true, recentMutations: updated.length };
+    this.untrackedMutations = [...recent, now].slice(-10);
+    return { allowed: true, recentMutations: this.untrackedMutations.length };
   }
 
   private getSkillsConfig(): SkillsConfig {
@@ -1364,6 +1379,9 @@ export class RelayHub extends DurableObject<Env> {
       Date.now(),
       approvalId
     );
+    if (this.countsCache) {
+      this.countsCache.pendingApprovalCount = Math.max(0, this.countsCache.pendingApprovalCount - 1);
+    }
 
     try {
       const res = await this.dispatchToolToClient("call_upstream_tool", {
@@ -1373,45 +1391,63 @@ export class RelayHub extends DurableObject<Env> {
       });
       if (!res.ok) {
         const errMsg = res.error ?? `Upstream tool '${serverName}__${originalToolName}' failed`;
+        const resolvedAt = Date.now();
+        const stderrText = truncateOutput(errMsg);
         this.ctx.storage.sql.exec(
           "UPDATE commands SET status = 'failed', exit_code = 1, stderr = ?, resolved_at = ? WHERE id = ?",
-          truncateOutput(errMsg),
-          Date.now(),
+          stderrText,
+          resolvedAt,
           approvalId
         );
-        const failed = mapCommandRow(
-          this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", approvalId).one()
-        );
+        const failed: CommandRecord = {
+          ...existing,
+          status: "failed",
+          exitCode: 1,
+          stderr: stderrText,
+          resolvedAt
+        };
         this.broadcastUi({ type: "command_updated", payload: failed });
         this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
         this.addActivity("tool_call", `Upstream tool failed: ${serverName}__${originalToolName}`, errMsg, "error");
         throw new Error(errMsg);
       }
 
+      const resolvedAt = Date.now();
+      const stdoutText = truncateOutput(JSON.stringify(res.result ?? {}));
       this.ctx.storage.sql.exec(
         "UPDATE commands SET status = 'user_approved', exit_code = 0, stdout = ?, resolved_at = ? WHERE id = ?",
-        truncateOutput(JSON.stringify(res.result ?? {})),
-        Date.now(),
+        stdoutText,
+        resolvedAt,
         approvalId
       );
-      const updated = mapCommandRow(
-        this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", approvalId).one()
-      );
+      const updated: CommandRecord = {
+        ...existing,
+        status: "user_approved",
+        exitCode: 0,
+        stdout: stdoutText,
+        resolvedAt
+      };
       this.broadcastUi({ type: "command_updated", payload: updated });
       this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
       this.addActivity("tool_call", `Approved MCP ${serverName}__${originalToolName}`, existing.cwd, "success");
       return res.result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const resolvedAt = Date.now();
+      const stderrText = truncateOutput(msg);
       this.ctx.storage.sql.exec(
         "UPDATE commands SET status = 'failed', exit_code = 1, stderr = ?, resolved_at = ? WHERE id = ?",
-        truncateOutput(msg),
-        Date.now(),
+        stderrText,
+        resolvedAt,
         approvalId
       );
-      const failed = mapCommandRow(
-        this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", approvalId).one()
-      );
+      const failed: CommandRecord = {
+        ...existing,
+        status: "failed",
+        exitCode: 1,
+        stderr: stderrText,
+        resolvedAt
+      };
       this.broadcastUi({ type: "command_updated", payload: failed });
       this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
       throw err;
@@ -1428,19 +1464,34 @@ export class RelayHub extends DurableObject<Env> {
     }
   }
 
+  private getCounts(): {
+    diffCount: number;
+    commandCount: number;
+    pendingApprovalCount: number;
+  } {
+    if (this.countsCache === null) {
+      const diffCount = this.ctx.storage.sql
+        .exec<{ c: number }>("SELECT COUNT(*) AS c FROM diffs")
+        .one().c;
+      const commandCount = this.ctx.storage.sql
+        .exec<{ c: number }>("SELECT COUNT(*) AS c FROM commands")
+        .one().c;
+      const pendingApprovalCount = this.ctx.storage.sql
+        .exec<{ c: number }>("SELECT COUNT(*) AS c FROM commands WHERE status = 'pending_approval'")
+        .one().c;
+      this.countsCache = { diffCount, commandCount, pendingApprovalCount };
+    }
+    return this.countsCache;
+  }
+
   async getStatus(deviceIdOverride?: string): Promise<SystemStatus> {
     const deviceId = this.getResolvedDeviceId(deviceIdOverride);
     const client = this.getActiveClientInfo();
     const executionMode = (this.getSetting("executionMode") === "bypass" ? "bypass" : "auto") as ExecutionMode;
-    const wsCount = this.ctx.storage.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM workspaces").one().c;
-    const enabledWsCount = this.ctx.storage.sql
-      .exec<{ c: number }>("SELECT COUNT(*) AS c FROM workspaces WHERE enabled = 1")
-      .one().c;
-    const pendingCount = this.ctx.storage.sql
-      .exec<{ c: number }>("SELECT COUNT(*) AS c FROM commands WHERE status = 'pending_approval'")
-      .one().c;
-    const diffCount = this.ctx.storage.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM diffs").one().c;
-    const cmdCount = this.ctx.storage.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM commands").one().c;
+    const workspaces = await this.listWorkspaces();
+    const wsCount = workspaces.length;
+    const enabledWsCount = workspaces.filter((w) => w.enabled).length;
+    const { diffCount, commandCount, pendingApprovalCount } = this.getCounts();
 
     return {
       deviceId,
@@ -1450,17 +1501,21 @@ export class RelayHub extends DurableObject<Env> {
       executionMode,
       workspaceCount: wsCount,
       enabledWorkspaceCount: enabledWsCount,
-      pendingApprovalCount: pendingCount,
+      pendingApprovalCount,
       diffCount,
-      commandCount: cmdCount
+      commandCount
     };
   }
 
   async listWorkspaces(): Promise<Workspace[]> {
+    if (this.workspacesCache !== null) {
+      return this.workspacesCache;
+    }
     const rows = this.ctx.storage.sql
       .exec<WorkspaceRow>("SELECT * FROM workspaces ORDER BY created_at ASC")
       .toArray();
-    return rows.map(mapWorkspaceRow);
+    this.workspacesCache = rows.map(mapWorkspaceRow);
+    return this.workspacesCache;
   }
 
   async addWorkspace(input: { name: string; path: string; description?: string }): Promise<Workspace> {
@@ -1479,6 +1534,7 @@ export class RelayHub extends DurableObject<Env> {
       description,
       now
     );
+    this.workspacesCache = null;
 
     const row = this.ctx.storage.sql.exec<WorkspaceRow>("SELECT * FROM workspaces WHERE id = ?", id).one();
     let workspace = mapWorkspaceRow(row);
@@ -1523,6 +1579,7 @@ export class RelayHub extends DurableObject<Env> {
       enabled,
       id
     );
+    this.workspacesCache = null;
 
     const updated = mapWorkspaceRow(
       this.ctx.storage.sql.exec<WorkspaceRow>("SELECT * FROM workspaces WHERE id = ?", id).one()
@@ -1540,6 +1597,7 @@ export class RelayHub extends DurableObject<Env> {
       return false;
     }
     this.ctx.storage.sql.exec("DELETE FROM workspaces WHERE id = ?", id);
+    this.workspacesCache = null;
     this.addActivity("workspace", `Workspace removed: ${existing.name}`, existing.path, "warning");
     this.broadcastUi({ type: "workspace_updated", payload: await this.listWorkspaces() });
     this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
@@ -1564,6 +1622,7 @@ export class RelayHub extends DurableObject<Env> {
       data.gitBranch ?? null,
       id
     );
+    this.workspacesCache = null;
     const updated = mapWorkspaceRow(
       this.ctx.storage.sql.exec<WorkspaceRow>("SELECT * FROM workspaces WHERE id = ?", id).one()
     );
@@ -1585,34 +1644,104 @@ export class RelayHub extends DurableObject<Env> {
     return rows.map(mapDiffRow);
   }
 
-  private pruneDiffSnapshots(filePath: string): void {
-    this.ctx.storage.sql.exec(
-      `UPDATE diffs
-       SET before_content = NULL, can_revert = 0
-       WHERE file_path = ?
-         AND can_revert = 1
-         AND id NOT IN (
-           SELECT id FROM diffs
-           WHERE file_path = ? AND can_revert = 1
-           ORDER BY created_at DESC, rowid DESC
-           LIMIT ?
-         )`,
-      filePath,
-      filePath,
-      MAX_SNAPSHOTS_PER_FILE
-    );
-    this.ctx.storage.sql.exec(
-      `UPDATE diffs
-       SET before_content = NULL, can_revert = 0
-       WHERE can_revert = 1
-         AND id NOT IN (
-           SELECT id FROM diffs
+  private pruneDiffSnapshots(filePath: string): string[] {
+    const expiredIds: string[] = [];
+    const perFileExpired = this.ctx.storage.sql
+      .exec<{ id: string }>(
+        `SELECT id FROM diffs
+         WHERE file_path = ? AND can_revert = 1
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 20 OFFSET ?`,
+        filePath,
+        MAX_SNAPSHOTS_PER_FILE
+      )
+      .toArray();
+    for (const row of perFileExpired) {
+      this.ctx.storage.sql.exec(
+        "UPDATE diffs SET before_content = NULL, can_revert = 0 WHERE id = ?",
+        row.id
+      );
+      expiredIds.push(row.id);
+    }
+    if (this.activeRevertSnapshotCount !== null && perFileExpired.length > 0) {
+      this.activeRevertSnapshotCount = Math.max(
+        0,
+        this.activeRevertSnapshotCount - perFileExpired.length
+      );
+    }
+
+    if (this.activeRevertSnapshotCount === null) {
+      this.activeRevertSnapshotCount = this.ctx.storage.sql
+        .exec<{ c: number }>("SELECT COUNT(*) AS c FROM diffs WHERE can_revert = 1")
+        .one().c;
+    }
+
+    if (this.activeRevertSnapshotCount > MAX_SNAPSHOTS_PER_DEVICE) {
+      const perDeviceExpired = this.ctx.storage.sql
+        .exec<{ id: string }>(
+          `SELECT id FROM diffs
            WHERE can_revert = 1
            ORDER BY created_at DESC, rowid DESC
-           LIMIT ?
-         )`,
-      MAX_SNAPSHOTS_PER_DEVICE
-    );
+           LIMIT 20 OFFSET ?`,
+          MAX_SNAPSHOTS_PER_DEVICE
+        )
+        .toArray();
+      for (const row of perDeviceExpired) {
+        this.ctx.storage.sql.exec(
+          "UPDATE diffs SET before_content = NULL, can_revert = 0 WHERE id = ?",
+          row.id
+        );
+        expiredIds.push(row.id);
+      }
+      this.activeRevertSnapshotCount = Math.max(
+        0,
+        this.activeRevertSnapshotCount - perDeviceExpired.length
+      );
+    }
+
+    return expiredIds;
+  }
+
+  private pruneOldDiffs(): void {
+    this.diffInsertsSincePrune += 1;
+    if (this.diffInsertsSincePrune < PRUNE_BATCH_INTERVAL) {
+      return;
+    }
+    this.diffInsertsSincePrune = 0;
+    const cutoffRows = this.ctx.storage.sql
+      .exec<{ created_at: number }>(
+        "SELECT created_at FROM diffs ORDER BY created_at DESC LIMIT 1 OFFSET ?",
+        MAX_DIFF_HISTORY - 1
+      )
+      .toArray();
+    const cutoff = cutoffRows[0]?.created_at;
+    if (cutoff !== undefined) {
+      this.ctx.storage.sql.exec("DELETE FROM diffs WHERE created_at < ?", cutoff);
+      this.countsCache = null;
+      this.activeRevertSnapshotCount = null;
+    }
+  }
+
+  private pruneOldCommands(): void {
+    this.commandInsertsSincePrune += 1;
+    if (this.commandInsertsSincePrune < PRUNE_BATCH_INTERVAL) {
+      return;
+    }
+    this.commandInsertsSincePrune = 0;
+    const cutoffRows = this.ctx.storage.sql
+      .exec<{ created_at: number }>(
+        "SELECT created_at FROM commands ORDER BY created_at DESC LIMIT 1 OFFSET ?",
+        MAX_COMMAND_HISTORY - 1
+      )
+      .toArray();
+    const cutoff = cutoffRows[0]?.created_at;
+    if (cutoff !== undefined) {
+      this.ctx.storage.sql.exec(
+        "DELETE FROM commands WHERE created_at < ? AND status != 'pending_approval'",
+        cutoff
+      );
+      this.countsCache = null;
+    }
   }
 
   async listCommands(limit = 100): Promise<CommandRecord[]> {
@@ -1631,11 +1760,8 @@ export class RelayHub extends DurableObject<Env> {
   }
 
   async listActivities(limit = 100): Promise<ActivityRecord[]> {
-    const safeLimit = Math.max(1, Math.min(300, limit));
-    const rows = this.ctx.storage.sql
-      .exec<ActivityRow>("SELECT * FROM activities ORDER BY created_at DESC LIMIT ?", safeLimit)
-      .toArray();
-    return rows.map(mapActivityRow);
+    const safeLimit = Math.max(1, Math.min(MAX_ACTIVITY_ITEMS, limit));
+    return this.activitiesBuffer.slice(0, safeLimit);
   }
 
   private async dispatchToolToClient(
@@ -1730,9 +1856,18 @@ export class RelayHub extends DurableObject<Env> {
         canRevert ? 1 : 0,
         null
       );
-      this.pruneDiffSnapshots(diffRecord.filePath);
+      if (this.countsCache) {
+        this.countsCache.diffCount += 1;
+      }
+      if (canRevert && this.activeRevertSnapshotCount !== null) {
+        this.activeRevertSnapshotCount += 1;
+      }
+      const expiredIds = canRevert ? this.pruneDiffSnapshots(diffRecord.filePath) : [];
+      this.pruneOldDiffs();
       this.broadcastUi({ type: "diff_created", payload: diffRecord });
-      this.broadcastUi({ type: "diffs_updated", payload: await this.listDiffs(100) });
+      if (expiredIds.length > 0) {
+        this.broadcastUi({ type: "diffs_snapshots_expired", payload: { ids: expiredIds } });
+      }
       this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
       this.addActivity(
         "diff",
@@ -1787,6 +1922,9 @@ export class RelayHub extends DurableObject<Env> {
       Date.now(),
       diffId
     );
+    if (this.activeRevertSnapshotCount !== null) {
+      this.activeRevertSnapshotCount = Math.max(0, this.activeRevertSnapshotCount - 1);
+    }
     this.addActivity("diff", `Reverted ${row.file_path}`, `Rolled back ${row.operation} (${diffId.slice(0, 8)})`, "warning");
     const diffs = await this.listDiffs(100);
     this.broadcastUi({ type: "diffs_updated", payload: diffs });
@@ -1842,6 +1980,11 @@ export class RelayHub extends DurableObject<Env> {
       record.createdAt
     );
 
+    if (this.countsCache) {
+      this.countsCache.commandCount += 1;
+      this.countsCache.pendingApprovalCount += 1;
+    }
+    this.pruneOldCommands();
     this.broadcastUi({ type: "command_updated", payload: record });
     this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
     this.addActivity(
@@ -1868,32 +2011,16 @@ export class RelayHub extends DurableObject<Env> {
     const id = input.existingId ?? crypto.randomUUID();
     const now = Date.now();
 
-    if (!input.existingId) {
-      this.ctx.storage.sql.exec(
-        `INSERT INTO commands (
-          id, workspace_id, workspace_name, command, cwd, mode,
-          model_risk, effective_risk, risk_reason, status,
-          exit_code, stdout, stderr, duration_ms, created_at, resolved_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', '', NULL, ?, NULL)`,
-        id,
-        input.workspaceId,
-        input.workspaceName,
-        input.command,
-        input.cwd,
-        input.mode,
-        input.modelRisk,
-        input.effectiveRisk,
-        input.riskReason,
-        input.approvalStatus,
-        now
-      );
-    } else {
+    if (input.existingId) {
       this.ctx.storage.sql.exec(
         "UPDATE commands SET status = ?, resolved_at = ? WHERE id = ?",
         input.approvalStatus,
         now,
         id
       );
+      if (this.countsCache) {
+        this.countsCache.pendingApprovalCount = Math.max(0, this.countsCache.pendingApprovalCount - 1);
+      }
     }
 
     let exitCode: number | null = null;
@@ -1925,22 +2052,71 @@ export class RelayHub extends DurableObject<Env> {
     }
 
     const resolvedAt = Date.now();
-    this.ctx.storage.sql.exec(
-      `UPDATE commands
-       SET status = ?, exit_code = ?, stdout = ?, stderr = ?, duration_ms = ?, resolved_at = ?
-       WHERE id = ?`,
-      finalStatus,
-      exitCode,
-      stdout,
-      stderr,
-      durationMs,
-      resolvedAt,
-      id
-    );
+    let record: CommandRecord;
+    if (input.existingId) {
+      this.ctx.storage.sql.exec(
+        `UPDATE commands
+         SET status = ?, exit_code = ?, stdout = ?, stderr = ?, duration_ms = ?, resolved_at = ?
+         WHERE id = ?`,
+        finalStatus,
+        exitCode,
+        stdout,
+        stderr,
+        durationMs,
+        resolvedAt,
+        id
+      );
+      record = mapCommandRow(
+        this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", id).one()
+      );
+    } else {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO commands (
+          id, workspace_id, workspace_name, command, cwd, mode,
+          model_risk, effective_risk, risk_reason, status,
+          exit_code, stdout, stderr, duration_ms, created_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        input.workspaceId,
+        input.workspaceName,
+        input.command,
+        input.cwd,
+        input.mode,
+        input.modelRisk,
+        input.effectiveRisk,
+        input.riskReason,
+        finalStatus,
+        exitCode,
+        stdout,
+        stderr,
+        durationMs,
+        now,
+        resolvedAt
+      );
+      if (this.countsCache) {
+        this.countsCache.commandCount += 1;
+      }
+      this.pruneOldCommands();
+      record = {
+        id,
+        workspaceId: input.workspaceId,
+        workspaceName: input.workspaceName,
+        command: input.command,
+        cwd: input.cwd,
+        mode: input.mode,
+        modelRisk: input.modelRisk,
+        effectiveRisk: input.effectiveRisk,
+        riskReason: input.riskReason,
+        status: finalStatus,
+        exitCode,
+        stdout,
+        stderr,
+        durationMs,
+        createdAt: now,
+        resolvedAt
+      };
+    }
 
-    const record = mapCommandRow(
-      this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", id).one()
-    );
     this.broadcastUi({ type: "command_updated", payload: record });
     this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
     this.addActivity(
@@ -1974,9 +2150,15 @@ export class RelayHub extends DurableObject<Env> {
         now,
         id
       );
-      const updated = mapCommandRow(
-        this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", id).one()
-      );
+      if (this.countsCache) {
+        this.countsCache.pendingApprovalCount = Math.max(0, this.countsCache.pendingApprovalCount - 1);
+      }
+      const updated: CommandRecord = {
+        ...existing,
+        status: "rejected",
+        stderr: stderrText,
+        resolvedAt: now
+      };
       this.broadcastUi({ type: "command_updated", payload: updated });
       this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
       this.addActivity("approval", "Command rejected", existing.command, "warning");
@@ -2012,6 +2194,9 @@ export class RelayHub extends DurableObject<Env> {
       now,
       approvalId
     );
+    if (this.countsCache) {
+      this.countsCache.pendingApprovalCount = Math.max(0, this.countsCache.pendingApprovalCount - 1);
+    }
 
     try {
       const res = await this.dispatchToolToClient("start_background_command", {
@@ -2020,15 +2205,21 @@ export class RelayHub extends DurableObject<Env> {
       });
       if (!res.ok) {
         const errMsg = res.error ?? "Failed to start background command";
+        const resolvedAt = Date.now();
+        const stderrText = truncateOutput(errMsg);
         this.ctx.storage.sql.exec(
           "UPDATE commands SET status = 'failed', exit_code = 1, stderr = ?, resolved_at = ? WHERE id = ?",
-          truncateOutput(errMsg),
-          Date.now(),
+          stderrText,
+          resolvedAt,
           approvalId
         );
-        const failed = mapCommandRow(
-          this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", approvalId).one()
-        );
+        const failed: CommandRecord = {
+          ...existing,
+          status: "failed",
+          exitCode: 1,
+          stderr: stderrText,
+          resolvedAt
+        };
         this.broadcastUi({ type: "command_updated", payload: failed });
         this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
         this.addActivity("command", "Background command failed", `${existing.command} @ ${existing.cwd}`, "error");
@@ -2036,30 +2227,42 @@ export class RelayHub extends DurableObject<Env> {
       }
 
       const summary = JSON.stringify(res.result ?? {});
+      const resolvedAt = Date.now();
+      const stdoutText = truncateOutput(summary);
       this.ctx.storage.sql.exec(
         "UPDATE commands SET status = 'user_approved', exit_code = 0, stdout = ?, resolved_at = ? WHERE id = ?",
-        truncateOutput(summary),
-        Date.now(),
+        stdoutText,
+        resolvedAt,
         approvalId
       );
-      const updated = mapCommandRow(
-        this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", approvalId).one()
-      );
+      const updated: CommandRecord = {
+        ...existing,
+        status: "user_approved",
+        exitCode: 0,
+        stdout: stdoutText,
+        resolvedAt
+      };
       this.broadcastUi({ type: "command_updated", payload: updated });
       this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
       this.addActivity("command", "Background command started", `${existing.command} @ ${existing.cwd}`, "success");
       return res.result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const resolvedAt = Date.now();
+      const stderrText = truncateOutput(msg);
       this.ctx.storage.sql.exec(
         "UPDATE commands SET status = 'failed', exit_code = 1, stderr = ?, resolved_at = ? WHERE id = ?",
-        truncateOutput(msg),
-        Date.now(),
+        stderrText,
+        resolvedAt,
         approvalId
       );
-      const failed = mapCommandRow(
-        this.ctx.storage.sql.exec<CommandRow>("SELECT * FROM commands WHERE id = ?", approvalId).one()
-      );
+      const failed: CommandRecord = {
+        ...existing,
+        status: "failed",
+        exitCode: 1,
+        stderr: stderrText,
+        resolvedAt
+      };
       this.broadcastUi({ type: "command_updated", payload: failed });
       this.broadcastUi({ type: "status_changed", payload: await this.getStatus() });
       throw err;
