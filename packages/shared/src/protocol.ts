@@ -273,10 +273,19 @@ export interface UiEvent {
   payload: unknown;
 }
 
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
 }
 
 export const MCP_TOOLS: McpToolDefinition[] = [
@@ -284,6 +293,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "list_workspaces",
     description:
       "List all registered local workspace directories on the connected client machine, including their names, paths, enabled state, and git branch.",
+    annotations: {
+      title: "List Workspaces",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {},
@@ -293,12 +309,20 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "list_dir",
     description: "List files and subdirectories inside a workspace directory.",
+    annotations: {
+      title: "List Directory",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
         path: {
           type: "string",
-          description: "Absolute path inside an enabled workspace, or relative path if workspace is provided."
+          description:
+            "Optional absolute path inside an enabled workspace, or relative path. Defaults to the workspace root when a single workspace is enabled or 'workspace' is specified."
         },
         workspace: {
           type: "string",
@@ -308,19 +332,26 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: "boolean",
           description: "Include dotfiles/hidden entries (default false)."
         }
-      },
-      required: ["path"]
+      }
     }
   },
   {
     name: "find_files",
     description: "Recursively search for files matching a glob or substring pattern inside a workspace.",
+    annotations: {
+      title: "Find Files",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
         path: {
           type: "string",
-          description: "Root directory path to search within an enabled workspace."
+          description:
+            "Optional root directory path to search within an enabled workspace. Defaults to the workspace root when a single workspace is enabled or 'workspace' is specified."
         },
         workspace: {
           type: "string",
@@ -334,14 +365,20 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           type: "integer",
           description: "Maximum files to return (default 100, max 500)."
         }
-      },
-      required: ["path"]
+      }
     }
   },
   {
     name: "read_file",
     description:
       "Read a file from an enabled workspace. Supports plain text/code files (with optional 1-based start_line/end_line) as well as images (PNG, JPEG, GIF, WebP, BMP), PDFs, and audio files (MP3, WAV, OGG, M4A, FLAC, AAC) up to 700 KB returned as native MCP multimodal content.",
+    annotations: {
+      title: "Read File",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -369,6 +406,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "write_file",
     description:
       "Create or overwrite a file inside an enabled workspace. Automatically records a unified diff in the WebUI.",
+    annotations: {
+      title: "Write File",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -392,6 +436,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "edit_file",
     description:
       "Apply an exact search-and-replace edit to an existing file inside an enabled workspace. Records a unified diff in the WebUI.",
+    annotations: {
+      title: "Edit File",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -422,6 +473,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "delete_file",
     description: "Delete a file inside an enabled workspace and record the deletion diff in the WebUI.",
+    annotations: {
+      title: "Delete File",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -440,12 +498,20 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "grep_search",
     description: "Search file contents for a text or regex pattern inside an enabled workspace.",
+    annotations: {
+      title: "Search File Contents",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
         path: {
           type: "string",
-          description: "Directory or file path inside an enabled workspace."
+          description:
+            "Optional directory or file path inside an enabled workspace. Defaults to the workspace root when a single workspace is enabled or 'workspace' is specified."
         },
         workspace: {
           type: "string",
@@ -468,13 +534,20 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           description: "Maximum matches to return (default 100, max 300)."
         }
       },
-      required: ["path", "query"]
+      required: ["query"]
     }
   },
   {
     name: "run_command",
     description:
       "Execute a shell command inside an enabled workspace. In 'auto' mode, evaluate optional risk_level ('safe' | 'moderate' | 'high') and risk_reason; if omitted, risk_level defaults to 'moderate'. If risk is 'moderate' or 'high' (or upgraded by safety policy), the server returns APPROVAL_REQUIRED with an approval_id: ask the user in chat to reply '允许' or '拒绝'. If approved, call run_command again with the exact same command, cwd, user_approved=true, and approval_id. If rejected, call reject_command(approval_id).",
+    annotations: {
+      title: "Run Shell Command",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -516,6 +589,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "reject_command",
     description:
       "Mark a pending command approval as rejected after the user replies '拒绝' in the conversation.",
+    annotations: {
+      title: "Reject Pending Command",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -534,6 +614,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "git_status",
     description: "Run git status (--short --branch) in an enabled workspace.",
+    annotations: {
+      title: "Git Status",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -551,6 +638,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "git_diff",
     description: "Get git diff for an enabled workspace or specific file.",
+    annotations: {
+      title: "Git Diff",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -572,6 +666,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "get_system_info",
     description: "Return OS, architecture, Node version, hostname, and active workspaces of the connected client machine.",
+    annotations: {
+      title: "Get System Info",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {},
@@ -582,6 +683,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "manage_todo_list",
     description:
       "Manage the live task todo list displayed in the WebUI. Simple 1-2 step tasks do NOT need a todo list, whereas multi-step/long tasks (3+ steps, multiple file edits, refactors, feature builds) MUST first call manage_todo_list with action='set' before writing/editing/deleting files or running commands. Update progress with action='update' or 'set' as steps finish or change, and ALWAYS call action='clear' immediately once all steps are done (do not leave finished checklists lingering). The gateway enforces this after 2 mutating calls without an active todo list.",
+    annotations: {
+      title: "Manage Task Todo List",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -628,6 +736,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "list_skills",
     description:
       "List available read-only local Agent Skills (name, description, source) discovered on the connected machine. Only populated when Agent Skills support is enabled on the device.",
+    annotations: {
+      title: "List Agent Skills",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -643,6 +758,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "read_skill",
     description:
       "Load a discovered local Agent Skill's SKILL.md instructions (or a relative read-only reference file inside that skill's directory). Use this on-demand whenever a user request matches a skill's description.",
+    annotations: {
+      title: "Read Agent Skill",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -662,6 +784,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "start_background_command",
     description:
       "Start a long-running shell command asynchronously in the background inside an enabled workspace (returns job_id, pid, status immediately). Use this instead of run_command for long builds/installs/dev servers (>60s), then poll with get_command_output or stop with kill_command. Follows the same risk/approval policy as run_command in 'auto' mode.",
+    annotations: {
+      title: "Start Background Command",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -702,6 +831,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "get_command_output",
     description:
       "Poll status and captured stdout/stderr output of a background command started by start_background_command.",
+    annotations: {
+      title: "Get Background Command Output",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -725,6 +861,13 @@ export const MCP_TOOLS: McpToolDefinition[] = [
     name: "kill_command",
     description:
       "Terminate a running background command (and its entire spawned process group) started by start_background_command.",
+    annotations: {
+      title: "Kill Background Command",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     inputSchema: {
       type: "object",
       properties: {

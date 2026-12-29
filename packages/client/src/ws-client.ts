@@ -12,8 +12,8 @@ import { killAllBackgroundJobs } from "./jobs.js";
 import { handleToolRequest } from "./tools.js";
 import { UpstreamMcpManager } from "./upstream.js";
 
-const CLIENT_VERSION = "v0.1.9";
-const HEARTBEAT_TIMEOUT_MS = 75_000;
+const CLIENT_VERSION = "v0.1.11";
+const HEARTBEAT_TIMEOUT_MS = 40_000;
 
 export interface RelayClientOptions {
   url: string;
@@ -171,7 +171,7 @@ export class RelayWsClient {
           }
           ws.send("ping");
         }
-      }, 30_000);
+      }, 15_000);
     });
 
     ws.on("message", async (data) => {
@@ -206,6 +206,19 @@ export class RelayWsClient {
 
       if (parsed.type === "tool_request") {
         const req = parsed as ToolRequestPayload;
+        if (req.tool === "__ping") {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: "tool_response",
+                requestId: req.requestId,
+                ok: true,
+                result: { pong: true }
+              })
+            );
+          }
+          return;
+        }
         console.log(`[gemini-mcp-client] -> ${req.tool} (${req.requestId.slice(0, 8)})`);
         if (req.tool === "refresh_upstream_mcp") {
           const servers = await this.upstreamMgr.refreshAll();

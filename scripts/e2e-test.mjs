@@ -235,7 +235,7 @@ async function run() {
     const { devices } = await devsRes.json();
     assert.equal(devices.length, 2);
     assert.ok(devices.every((d) => d.online));
-    assert.ok(devices.every((d) => d.clientVersion === "v0.1.9"));
+    assert.ok(devices.every((d) => d.clientVersion === "v0.1.11"));
 
     console.log("4. Verifying per-device token isolation & custom password update...");
     const crossAuth = await mcpCall(cfg2.mcpUrl, "initialize", {}, cfg1.gatewayToken);
@@ -651,6 +651,22 @@ async function run() {
     const toolsRes = await mcpCall(cfg1.mcpUrl, "tools/list", {}, customDevicePass);
     const runCmdTool = toolsRes.body.result.tools.find((t) => t.name === "run_command");
     assert.deepEqual(runCmdTool.inputSchema.required, ["command"]);
+    assert.ok(runCmdTool.description.includes(tempWs1), "run_command description should include enabled workspace path");
+    assert.equal(runCmdTool.annotations?.destructiveHint, true);
+
+    const readFileTool = toolsRes.body.result.tools.find((t) => t.name === "read_file");
+    assert.ok(readFileTool.description.includes(tempWs1), "read_file description should include enabled workspace path");
+    assert.equal(readFileTool.annotations?.readOnlyHint, true);
+
+    const listDirTool = toolsRes.body.result.tools.find((t) => t.name === "list_dir");
+    assert.equal(listDirTool.inputSchema.required, undefined);
+    const defaultListDirRes = await mcpCall(
+      cfg1.mcpUrl,
+      "tools/call",
+      { name: "list_dir", arguments: {} },
+      customDevicePass
+    );
+    assert.notEqual(defaultListDirRes.body.result.isError, true);
 
     // Issue #1: Validation failure logs to WebUI Activities without consuming todo-gate budget
     const badCwdCmd = await mcpCall(
@@ -666,6 +682,10 @@ async function run() {
       customDevicePass
     );
     assert.equal(badCwdCmd.body.result.isError, true);
+    assert.ok(
+      badCwdCmd.body.result.content[0].text.includes(tempWs1),
+      "bad cwd error should include enabled workspace hint"
+    );
     const actRes = await fetch(`${BASE_URL}/api/devices/${cfg1.deviceId}/activities?limit=20`, {
       headers: { Cookie: cookieHeader }
     });

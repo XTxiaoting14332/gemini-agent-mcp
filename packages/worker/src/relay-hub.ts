@@ -119,6 +119,8 @@ const MAX_SKILLS_CUSTOM_PATHS = 20;
 const MAX_SKILLS_INDEXED = 100;
 const MAX_UPSTREAM_SERVERS = 20;
 const MAX_UPSTREAM_TOOLS_TOTAL = 200;
+const LIVENESS_PROBE_IDLE_MS = 20_000;
+const LIVENESS_PROBE_TIMEOUT_MS = 4_000;
 
 function normalizeUpstreamStatus(raw: unknown): UpstreamServerStatus {
   if (raw === "connected" || raw === "error" || raw === "disabled" || raw === "connecting") {
@@ -218,6 +220,8 @@ export class RelayHub extends DurableObject<Env> {
   private untrackedMutations: number[] = [];
   private diffInsertsSincePrune = 0;
   private commandInsertsSincePrune = 0;
+  private lastClientActivityAt = 0;
+  private inFlightProbe: Promise<void> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -482,6 +486,7 @@ export class RelayHub extends DurableObject<Env> {
 
     if (url.pathname === "/ws/client") {
       const deviceId = this.getResolvedDeviceId(headerDeviceId);
+      this.lastClientActivityAt = 0;
       // Close stale client sockets for this device
       for (const existing of this.ctx.getWebSockets("client")) {
         try {
@@ -549,6 +554,7 @@ export class RelayHub extends DurableObject<Env> {
     }
 
     if (parsed.type === "client_hello") {
+      this.lastClientActivityAt = Date.now();
       const hello = parsed as ClientHelloPayload;
       const deviceId = this.getResolvedDeviceId(hello.deviceId || undefined);
       const existing = (ws.deserializeAttachment() as ClientInfo | null) ?? {
@@ -619,6 +625,7 @@ export class RelayHub extends DurableObject<Env> {
     }
 
     if (parsed.type === "upstream_tools_updated") {
+      this.lastClientActivityAt = Date.now();
       const msg = parsed as UpstreamToolsUpdatedPayload;
       if (Array.isArray(msg.servers)) {
         const nextUpstream = this.saveUpstreamServers(msg.servers);
@@ -637,6 +644,7 @@ export class RelayHub extends DurableObject<Env> {
     }
 
     if (parsed.type === "tool_response") {
+      this.lastClientActivityAt = Date.now();
       const pending = this.pendingCalls.get(parsed.requestId);
       if (pending) {
         clearTimeout(pending.timer);
@@ -657,6 +665,7 @@ export class RelayHub extends DurableObject<Env> {
     if (tags.includes("client")) {
       const remaining = this.ctx.getWebSockets("client").filter((s) => s !== ws);
       if (remaining.length === 0) {
+        this.lastClientActivityAt = 0;
         const deviceId = this.getResolvedDeviceId();
         const registry = this.env.REGISTRY_HUB.getByName("global");
         await registry.markDeviceOffline(deviceId);
@@ -1764,10 +1773,82 @@ export class RelayHub extends DurableObject<Env> {
     return this.activitiesBuffer.slice(0, safeLimit);
   }
 
+  private async ensureClientSocketAlive(ws: WebSocket): Promise<void> {
+    if (Date.now() - this.lastClientActivityAt < LIVENESS_PROBE_IDLE_MS) {
+      return;
+    }
+    if (this.inFlightProbe) {
+      return this.inFlightProbe;
+    }
+
+    const probe = (async () => {
+      const probeId = crypto.randomUUID();
+      try {
+        await new Promise<ToolResponsePayload>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            this.pendingCalls.delete(probeId);
+            reject(new Error("liveness probe timeout"));
+          }, LIVENESS_PROBE_TIMEOUT_MS);
+
+          this.pendingCalls.set(probeId, { resolve, reject, timer });
+          try {
+            ws.send(
+              JSON.stringify({
+                type: "tool_request",
+                requestId: probeId,
+                tool: "__ping",
+                args: {},
+                workspaces: [],
+                commandTimeoutMs: LIVENESS_PROBE_TIMEOUT_MS
+              } satisfies ToolRequestPayload)
+            );
+          } catch (err) {
+            clearTimeout(timer);
+            this.pendingCalls.delete(probeId);
+            reject(err instanceof Error ? err : new Error("Failed to send liveness probe"));
+          }
+        });
+      } catch {
+        this.lastClientActivityAt = 0;
+        try {
+          ws.close(1011, "Client liveness probe timed out");
+        } catch {
+          // ignore
+        }
+        const remaining = this.ctx.getWebSockets("client").filter((s) => s !== ws);
+        if (remaining.length === 0) {
+          const deviceId = this.getResolvedDeviceId();
+          const registry = this.env.REGISTRY_HUB.getByName("global");
+          await registry.markDeviceOffline(deviceId);
+          this.broadcastUi({ type: "status_changed", payload: await this.getStatus(deviceId) });
+        }
+        throw new Error(
+          "Local client connection was stale or unresponsive (liveness probe timed out after 4s) and has been reset. Wait a moment for the client to reconnect and retry."
+        );
+      }
+    })();
+
+    this.inFlightProbe = probe;
+    try {
+      await probe;
+    } finally {
+      this.inFlightProbe = null;
+    }
+  }
+
   private async dispatchToolToClient(
     tool: string,
     args: Record<string, unknown>
   ): Promise<ToolResponsePayload> {
+    const initialWs = this.getActiveClientSocket();
+    if (!initialWs) {
+      throw new Error(
+        "No local client daemon is connected. Start packages/client on your machine to connect via WebSocket."
+      );
+    }
+
+    await this.ensureClientSocketAlive(initialWs);
+
     const ws = this.getActiveClientSocket();
     if (!ws) {
       throw new Error(

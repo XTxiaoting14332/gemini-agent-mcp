@@ -146,7 +146,7 @@ func (c *Client) Run(ctx context.Context) {
 	})
 
 	backoff := 1 * time.Second
-	const heartbeatReadTimeout = 75 * time.Second
+	const heartbeatReadTimeout = 40 * time.Second
 
 	for {
 		if ctx.Err() != nil {
@@ -227,7 +227,7 @@ func (c *Client) Run(ctx context.Context) {
 
 		sessionCtx, cancelSession := context.WithCancel(ctx)
 		go func() {
-			ticker := time.NewTicker(30 * time.Second)
+			ticker := time.NewTicker(15 * time.Second)
 			defer ticker.Stop()
 			for {
 				select {
@@ -300,6 +300,15 @@ func (c *Client) Run(ctx context.Context) {
 			case "tool_request":
 				var req protocol.ToolRequestPayload
 				if err := json.Unmarshal(msgBytes, &req); err != nil {
+					continue
+				}
+				if req.Tool == "__ping" {
+					_ = c.writeJSON(conn, protocol.ToolResponsePayload{
+						Type:      "tool_response",
+						RequestID: req.RequestID,
+						OK:        true,
+						Result:    map[string]any{"pong": true},
+					})
 					continue
 				}
 				shortID := req.RequestID

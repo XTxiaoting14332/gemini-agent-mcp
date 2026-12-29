@@ -123,6 +123,55 @@ function mcpToolResult(payload: unknown): McpToolCallResult {
 
 const BUILT_IN_TOOL_NAMES = new Set(MCP_TOOLS.map((t) => t.name));
 
+const WORKSPACE_SCOPED_TOOLS = new Set([
+  "list_dir",
+  "find_files",
+  "read_file",
+  "write_file",
+  "edit_file",
+  "delete_file",
+  "grep_search",
+  "run_command",
+  "git_status",
+  "git_diff",
+  "start_background_command"
+]);
+
+function formatEnabledWorkspacesHint(workspaces: Workspace[]): string {
+  const enabled = workspaces.filter((w) => w.enabled);
+  if (enabled.length === 0) {
+    return "None (add and enable a workspace in the WebUI).";
+  }
+  const maxEntries = 12;
+  const maxChars = 1200;
+  const parts: string[] = [];
+  let charCount = 0;
+  for (const ws of enabled.slice(0, maxEntries)) {
+    const entry = `${ws.name} (${ws.path})`;
+    if (parts.length > 0 && charCount + entry.length + 2 > maxChars) {
+      break;
+    }
+    parts.push(entry);
+    charCount += entry.length + 2;
+  }
+  const omitted = enabled.length - parts.length;
+  return omitted > 0
+    ? `${parts.join("; ")} (+${omitted} more via list_workspaces)`
+    : parts.join("; ");
+}
+
+function buildDynamicBuiltInTools(workspaces: Workspace[]): McpToolDefinition[] {
+  const wsHint = formatEnabledWorkspacesHint(workspaces);
+  return MCP_TOOLS.map((tool) =>
+    WORKSPACE_SCOPED_TOOLS.has(tool.name)
+      ? {
+          ...tool,
+          description: `${tool.description}\nEnabled workspaces: ${wsHint}`
+        }
+      : tool
+  );
+}
+
 function buildUpstreamToolDefinitions(state: UpstreamMcpState): McpToolDefinition[] {
   const seen = new Set<string>(BUILT_IN_TOOL_NAMES);
   const defs: McpToolDefinition[] = [];
@@ -222,12 +271,31 @@ function normalizeWorkspacePath(p: string): string {
   return stripped || trimmed;
 }
 
+function isAbsolutePath(p: string): boolean {
+  return p.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(p);
+}
+
+function getPathBasename(p: string): string {
+  const segments = normalizeWorkspacePath(p).split(/[\\/]+/).filter(Boolean);
+  return segments[segments.length - 1] ?? "";
+}
+
+function isPathInsideWorkspace(normCwd: string, normWsPath: string): boolean {
+  const isWin = /^[a-zA-Z]:[\\/]/.test(normWsPath) || /^[a-zA-Z]:$/.test(normWsPath);
+  const cwdSlash = normCwd.replace(/\\/g, "/");
+  const wsSlash = normWsPath.replace(/\\/g, "/");
+  const lhs = isWin ? cwdSlash.toLowerCase() : cwdSlash;
+  const rhs = isWin ? wsSlash.toLowerCase() : wsSlash;
+  return lhs === rhs || lhs.startsWith(`${rhs}/`);
+}
+
 function resolveCommandWorkspaceAndCwd(
   workspaces: Workspace[],
   cwdArg: unknown,
   workspaceArg: unknown
 ): { cwd: string; workspace: Workspace | null } {
   const enabledWorkspaces = workspaces.filter((w) => w.enabled);
+  const wsHint = formatEnabledWorkspacesHint(workspaces);
   let matchedWorkspace: Workspace | null = null;
 
   if (typeof workspaceArg === "string" && workspaceArg.trim().length > 0) {
@@ -238,7 +306,7 @@ function resolveCommandWorkspaceAndCwd(
         (w) => w.id === needle || w.name === needle || normalizeWorkspacePath(w.path) === normNeedle
       ) ?? null;
     if (!matchedWorkspace) {
-      throw new Error(`Enabled workspace '${needle}' not found`);
+      throw new Error(`Enabled workspace '${needle}' not found. Enabled workspaces: ${wsHint}`);
     }
   }
 
@@ -248,29 +316,50 @@ function resolveCommandWorkspaceAndCwd(
     const normCwd = normalizeWorkspacePath(rawCwd);
     if (!matchedWorkspace) {
       matchedWorkspace =
-        enabledWorkspaces.find((w) => {
-          const wPath = normalizeWorkspacePath(w.path);
-          return normCwd === wPath || normCwd.startsWith(`${wPath}/`);
-        }) ?? null;
+        enabledWorkspaces.find((w) => isPathInsideWorkspace(normCwd, normalizeWorkspacePath(w.path))) ??
+        null;
     }
-    if (rawCwd.startsWith("/")) {
+    if (isAbsolutePath(rawCwd)) {
       if (!matchedWorkspace) {
         throw new Error(
-          `Path '${rawCwd}' is outside all enabled workspaces. Call list_workspaces first.`
+          `Path '${rawCwd}' is outside all enabled workspaces. Call list_workspaces first. Enabled workspaces: ${wsHint}`
         );
       }
       return { cwd: rawCwd, workspace: matchedWorkspace };
     }
     if (!matchedWorkspace) {
+      const cleaned = rawCwd.replace(/^\.[\\/]+/, "");
+      const sepMatch = cleaned.match(/^([^\\/]+)(?:[\\/](.*))?$/);
+      if (sepMatch?.[1]) {
+        const firstSeg = sepMatch[1];
+        const rest = sepMatch[2] ?? "";
+        const prefixMatches = enabledWorkspaces.filter(
+          (w) => w.name === firstSeg || w.id === firstSeg || getPathBasename(w.path) === firstSeg
+        );
+        if (prefixMatches.length === 1) {
+          const targetWs = prefixMatches[0]!;
+          const basePath = normalizeWorkspacePath(targetWs.path);
+          if (!rest) {
+            return { cwd: basePath, workspace: targetWs };
+          }
+          const sep = basePath.includes("\\") && !basePath.includes("/") ? "\\" : "/";
+          const normalizedRest = rest.replace(/[\\/]+/g, sep);
+          return { cwd: `${basePath}${sep}${normalizedRest}`, workspace: targetWs };
+        }
+      }
       if (enabledWorkspaces.length === 1) {
         matchedWorkspace = enabledWorkspaces[0]!;
       } else {
-        throw new Error("Relative cwd requires 'workspace' parameter when multiple workspaces exist");
+        throw new Error(
+          `Relative cwd requires 'workspace' parameter when multiple workspaces exist. Enabled workspaces: ${wsHint}`
+        );
       }
     }
     const basePath = normalizeWorkspacePath(matchedWorkspace.path);
-    const cleanedRel = rawCwd.replace(/^\.\/+/, "");
-    const resolved = cleanedRel ? `${basePath}/${cleanedRel}` : basePath;
+    const cleanedRel = rawCwd.replace(/^\.[\\/]+/, "");
+    const sep = basePath.includes("\\") && !basePath.includes("/") ? "\\" : "/";
+    const normalizedRel = cleanedRel.replace(/[\\/]+/g, sep);
+    const resolved = normalizedRel ? `${basePath}${sep}${normalizedRel}` : basePath;
     return { cwd: resolved, workspace: matchedWorkspace };
   }
 
@@ -282,7 +371,7 @@ function resolveCommandWorkspaceAndCwd(
     return { cwd: normalizeWorkspacePath(only.path), workspace: only };
   }
   throw new Error(
-    "Missing 'cwd' or 'workspace'. Call list_workspaces first to see available workspace paths."
+    `Missing 'cwd' or 'workspace'. Call list_workspaces first to see available workspace paths. Enabled workspaces: ${wsHint}`
   );
 }
 
@@ -790,7 +879,10 @@ async function processSingleRpc(
         ? requestedVersion
         : "2025-11-25";
       const sessionId = crypto.randomUUID();
-      const skillsState = await hub.getSkillsState();
+      const [skillsState, workspaces] = await Promise.all([
+        hub.getSkillsState(),
+        hub.listWorkspaces()
+      ]);
       const baseInstructions =
         "Remote local-machine coding harness connected via WebSocket Relay. Always call list_workspaces first to inspect registered local workspace paths. Simple 1-2 step tasks need no todo list; for multi-step/long tasks (3+ steps, multi-file changes, refactors), create a checklist first with manage_todo_list (action='set') before modifying files or running commands, update step statuses as you progress, and ALWAYS call manage_todo_list(action='clear') immediately when all steps are completed before giving your final answer. In 'auto' mode, evaluate command risk honestly and ask the user to reply '允许' or '拒绝' whenever run_command returns APPROVAL_REQUIRED.";
       return {
@@ -806,7 +898,7 @@ async function processSingleRpc(
             name: "gemini-mcp-gateway",
             version: "1.0.0"
           },
-          instructions: `${baseInstructions}${buildSkillsInstructionsSuffix(skillsState)}`
+          instructions: `${baseInstructions}\n\nCurrently enabled workspaces: ${formatEnabledWorkspacesHint(workspaces)}${buildSkillsInstructionsSuffix(skillsState)}`
         })
       };
     }
@@ -816,9 +908,15 @@ async function processSingleRpc(
     }
 
     case "tools/list": {
-      const upstreamState = JSON.parse(await hub.getUpstreamMcpStateJson()) as UpstreamMcpState;
+      const [workspaces, upstreamStateJson] = await Promise.all([
+        hub.listWorkspaces(),
+        hub.getUpstreamMcpStateJson()
+      ]);
+      const upstreamState = JSON.parse(upstreamStateJson) as UpstreamMcpState;
       const upstreamDefs = buildUpstreamToolDefinitions(upstreamState);
-      return { response: jsonRpcOk(id, { tools: [...MCP_TOOLS, ...upstreamDefs] }) };
+      return {
+        response: jsonRpcOk(id, { tools: [...buildDynamicBuiltInTools(workspaces), ...upstreamDefs] })
+      };
     }
 
     case "tools/call": {

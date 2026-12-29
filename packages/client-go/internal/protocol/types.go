@@ -40,7 +40,7 @@ type SkillsConfigHint struct {
 }
 
 // ClientVersion can be overridden via -ldflags at build time.
-var ClientVersion = "v0.1.9"
+var ClientVersion = "v0.1.11"
 
 type UpstreamToolSummary struct {
 	Name         string         `json:"name"`
