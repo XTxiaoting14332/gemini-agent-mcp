@@ -11,6 +11,8 @@ import {
 } from "./auth.js";
 import type { Env } from "./env.js";
 import { handleMcpRequest } from "./mcp.js";
+import { handleAllDevicesMcpRequest } from "./mcp-all.js";
+import { ALL_DEVICES_ID } from "./mcp-all-helpers.js";
 import { getPublicOrigin, handleOAuthAndMetadata } from "./oauth.js";
 import { RegistryHub } from "./registry-hub.js";
 import { RelayHub } from "./relay-hub.js";
@@ -419,6 +421,8 @@ export default {
     if (
       request.method === "OPTIONS" &&
       (url.pathname === "/mcp" ||
+        url.pathname === "/all" ||
+        url.pathname === "/all/" ||
         url.pathname.startsWith("/mcp/") ||
         url.pathname.startsWith("/api/") ||
         url.pathname.startsWith("/.well-known/") ||
@@ -439,6 +443,16 @@ export default {
       if (oauthRes) {
         return oauthRes;
       }
+    }
+
+    // Unified multi-device MCP endpoint: /mcp/all (and /all alias)
+    if (
+      url.pathname === "/mcp/all" ||
+      url.pathname === "/mcp/all/" ||
+      url.pathname === "/all" ||
+      url.pathname === "/all/"
+    ) {
+      return handleAllDevicesMcpRequest(request, registry, corsHeaders, env);
     }
 
     // Dedicated per-device MCP endpoint: /mcp/:deviceId
@@ -466,7 +480,7 @@ export default {
           return Response.json(
             {
               error:
-                "Multiple devices are registered. Use the device-specific endpoint /mcp/<deviceId>."
+                "Multiple devices are registered. Use the unified multi-device endpoint /mcp/all or a device-specific endpoint /mcp/<deviceId>."
             },
             { status: 400, headers: corsHeaders }
           );
@@ -495,6 +509,11 @@ export default {
       const deviceId =
         sanitizeDeviceId(request.headers.get("X-Device-Id") ?? url.searchParams.get("deviceId")) ??
         `dev_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      if (deviceId.toLowerCase() === ALL_DEVICES_ID) {
+        return new Response("Invalid device ID: 'all' is reserved for the unified multi-device endpoint", {
+          status: 400
+        });
+      }
       const hub = env.RELAY_HUB.getByName(deviceId);
 
       const publicOrigin = getPublicOrigin(request, url);

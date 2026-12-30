@@ -195,6 +195,21 @@ export class RegistryHub extends DurableObject<Env> {
     return this.getGlobalSettings(true);
   }
 
+  async getGlobalGatewayToken(): Promise<string> {
+    let token = this.getSetting("globalGatewayToken");
+    if (!token) {
+      token = generateToken("gmcp_all_");
+      this.setSetting("globalGatewayToken", token);
+    }
+    return token;
+  }
+
+  async rotateGlobalGatewayToken(): Promise<string> {
+    const next = generateToken("gmcp_all_");
+    this.setSetting("globalGatewayToken", next);
+    return next;
+  }
+
   async getGlobalSettings(includeSecret = false): Promise<GlobalSettings> {
     const clientToken = await this.getClientToken();
     const updatedRaw = this.getSetting("passwordUpdatedAt");
