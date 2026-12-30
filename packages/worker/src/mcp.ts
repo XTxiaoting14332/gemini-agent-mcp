@@ -377,6 +377,7 @@ function resolveCommandWorkspaceAndCwd(
 
 export interface HandleToolCallOptions {
   forceApproval?: boolean;
+  skipTodoGate?: boolean;
 }
 
 export async function handleToolCall(
@@ -386,6 +387,7 @@ export async function handleToolCall(
   options?: HandleToolCallOptions
 ): Promise<McpToolCallResult> {
   const forceApproval = options?.forceApproval === true;
+  const skipTodoGate = options?.skipTodoGate === true;
   if (name === "list_workspaces") {
     const [workspaces, skillsState] = await Promise.all([hub.listWorkspaces(), hub.getSkillsState()]);
     return mcpTextResult({
@@ -501,7 +503,7 @@ export async function handleToolCall(
       return mcpTextResult({ error: errMsg }, true);
     }
 
-    if (args.user_approved !== true) {
+    if (!skipTodoGate && args.user_approved !== true) {
       const gate = await hub.checkAndRecordTodoGate();
       if (!gate.allowed) {
         return mcpTextResult(
@@ -676,7 +678,7 @@ export async function handleToolCall(
       return mcpTextResult({ error: errMsg }, true);
     }
 
-    if (args.user_approved !== true) {
+    if (!skipTodoGate && args.user_approved !== true) {
       const gate = await hub.checkAndRecordTodoGate();
       if (!gate.allowed) {
         return mcpTextResult(
@@ -782,9 +784,9 @@ export async function handleToolCall(
       delete forwardArgs.user_approved;
       delete forwardArgs.approval_id;
 
-      if (srv.requireApproval) {
+      if (srv.requireApproval || forceApproval) {
         const settings = await hub.getSettings(false);
-        if (settings.executionMode === "auto") {
+        if (settings.executionMode === "auto" || forceApproval) {
           const cmdLabel = `[MCP:${srv.name}] ${matched.originalName}(${JSON.stringify(forwardArgs).slice(0, 120)})`;
           if (userApproved && approvalId) {
             const pending = await hub.getCommandById(approvalId);
@@ -841,7 +843,7 @@ export async function handleToolCall(
     throw new Error(`Unknown MCP tool: ${name}`);
   }
 
-  if (name === "write_file" || name === "edit_file" || name === "delete_file") {
+  if (!skipTodoGate && (name === "write_file" || name === "edit_file" || name === "delete_file")) {
     const gate = await hub.checkAndRecordTodoGate();
     if (!gate.allowed) {
       return mcpTextResult(

@@ -1,5 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
-import type { DeviceAccessMode, DeviceRoutingRule, DeviceSummary, GlobalSettings } from "@gemini-mcp/shared";
+import type {
+  DeviceAccessMode,
+  DeviceRoutingRule,
+  DeviceSummary,
+  GlobalSettings,
+  TodoItem,
+  TodoItemStatus,
+  TodoListState
+} from "@gemini-mcp/shared";
 import { generateToken, hashPassword, maskToken, verifyPassword } from "./auth.js";
 import type { Env } from "./env.js";
 
@@ -91,10 +99,20 @@ function mapDeviceRow(row: DeviceRow, ruleRow?: DeviceRuleRow): DeviceSummary {
 }
 
 const SCHEMA_VERSION = 2;
+const MAX_GLOBAL_TODO_ITEMS = 30;
+const GLOBAL_TODO_GATE_WINDOW_MS = 10 * 60 * 1000;
+
+function normalizeTodoStatus(raw: unknown): TodoItemStatus {
+  if (raw === "in_progress" || raw === "completed" || raw === "blocked") {
+    return raw;
+  }
+  return "pending";
+}
 
 export class RegistryHub extends DurableObject<Env> {
   private settingsCache = new Map<string, string>();
   private devicesCache: DeviceSummary[] | null = null;
+  private untrackedGlobalMutations: number[] = [];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -433,6 +451,132 @@ export class RegistryHub extends DurableObject<Env> {
       .exec<DeviceRuleRow>("SELECT * FROM device_rules WHERE device_id = ?", deviceId)
       .toArray()[0];
     return mapDeviceRow(existing, updatedRuleRow);
+  }
+
+  async getGlobalTodoList(): Promise<TodoListState> {
+    const raw = this.getSetting("global_todo_list");
+    if (!raw) {
+      return { title: "", items: [], updatedAt: 0 };
+    }
+    try {
+      const parsed = JSON.parse(raw) as Partial<TodoListState>;
+      const items = Array.isArray(parsed.items) ? parsed.items : [];
+      return {
+        title: typeof parsed.title === "string" ? parsed.title : "",
+        items,
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0
+      };
+    } catch {
+      return { title: "", items: [], updatedAt: 0 };
+    }
+  }
+
+  async manageGlobalTodoList(input: {
+    action: "set" | "update" | "get" | "clear";
+    title?: string;
+    items?: Array<{ id?: string; title?: string; status?: TodoItemStatus; note?: string }>;
+  }): Promise<TodoListState> {
+    const current = await this.getGlobalTodoList();
+    if (input.action === "get") {
+      return current;
+    }
+
+    if (input.action === "clear") {
+      const cleared: TodoListState = { title: "", items: [], updatedAt: Date.now() };
+      this.setSetting("global_todo_list", JSON.stringify(cleared));
+      this.untrackedGlobalMutations = [];
+      return cleared;
+    }
+
+    if (input.action === "set") {
+      const rawItems = Array.isArray(input.items) ? input.items : [];
+      const normalized: TodoItem[] = rawItems
+        .slice(0, MAX_GLOBAL_TODO_ITEMS)
+        .map((it, idx) => ({
+          id: typeof it.id === "string" && it.id.trim() ? it.id.trim() : String(idx + 1),
+          title: typeof it.title === "string" ? it.title.trim() : "",
+          status: normalizeTodoStatus(it.status),
+          ...(typeof it.note === "string" && it.note.trim() ? { note: it.note.trim() } : {})
+        }))
+        .filter((it) => it.title.length > 0);
+      if (normalized.length === 0) {
+        throw new Error("manage_todo_list action='set' requires at least 1 item with a non-empty title");
+      }
+      const nextState: TodoListState = {
+        title:
+          typeof input.title === "string" && input.title.trim()
+            ? input.title.trim()
+            : current.title || "Multi-Device Task Plan",
+        items: normalized,
+        updatedAt: Date.now()
+      };
+      this.setSetting("global_todo_list", JSON.stringify(nextState));
+      this.untrackedGlobalMutations = [];
+      return nextState;
+    }
+
+    const patches = Array.isArray(input.items) ? input.items : [];
+    const nextItems = current.items.map((it) => ({ ...it }));
+    for (const patch of patches) {
+      const patchId = typeof patch.id === "string" && patch.id.trim() ? patch.id.trim() : "";
+      const patchTitle = typeof patch.title === "string" ? patch.title.trim() : "";
+      let idx = -1;
+      if (patchId) {
+        idx = nextItems.findIndex((it) => it.id === patchId);
+      }
+      if (idx === -1 && patchTitle) {
+        idx = nextItems.findIndex((it) => it.title === patchTitle);
+      }
+      if (idx >= 0) {
+        const existing = nextItems[idx]!;
+        nextItems[idx] = {
+          id: existing.id,
+          title: patchTitle || existing.title,
+          status: patch.status !== undefined ? normalizeTodoStatus(patch.status) : existing.status,
+          ...(patch.note !== undefined
+            ? patch.note.trim()
+              ? { note: patch.note.trim() }
+              : {}
+            : existing.note
+              ? { note: existing.note }
+              : {})
+        };
+      } else if (patchTitle && nextItems.length < MAX_GLOBAL_TODO_ITEMS) {
+        nextItems.push({
+          id: patchId || String(nextItems.length + 1),
+          title: patchTitle,
+          status: normalizeTodoStatus(patch.status),
+          ...(typeof patch.note === "string" && patch.note.trim() ? { note: patch.note.trim() } : {})
+        });
+      }
+    }
+
+    const nextState: TodoListState = {
+      title:
+        typeof input.title === "string" && input.title.trim()
+          ? input.title.trim()
+          : current.title || "Multi-Device Task Plan",
+      items: nextItems,
+      updatedAt: Date.now()
+    };
+    this.setSetting("global_todo_list", JSON.stringify(nextState));
+    return nextState;
+  }
+
+  async checkAndRecordGlobalTodoGate(): Promise<{ allowed: boolean; recentMutations: number }> {
+    const todo = await this.getGlobalTodoList();
+    if (todo.items.length > 0) {
+      this.untrackedGlobalMutations = [];
+      return { allowed: true, recentMutations: 0 };
+    }
+    const now = Date.now();
+    const recent = this.untrackedGlobalMutations.filter((ts) => now - ts < GLOBAL_TODO_GATE_WINDOW_MS);
+    if (recent.length >= 2) {
+      this.untrackedGlobalMutations = recent.slice(-10);
+      return { allowed: false, recentMutations: recent.length };
+    }
+    this.untrackedGlobalMutations = [...recent, now].slice(-10);
+    return { allowed: true, recentMutations: this.untrackedGlobalMutations.length };
   }
 
   async deleteDevice(deviceId: string): Promise<boolean> {

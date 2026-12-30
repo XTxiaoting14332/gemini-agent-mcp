@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 import {
   buildMultiDeviceInstructions,
   buildMultiDeviceTools,
+  buildMultiDeviceUpstreamTools,
   decodeScopedId,
+  decodeUpstreamToolName,
   encodeScopedId,
+  encodeUpstreamToolName,
   resolveTargetDevice,
   rewriteResultWithScopedIds
 } from "../.test-dist/mcp-all-helpers.js";
@@ -633,4 +636,230 @@ test("Phase 2 rule engine: enabledInAll, read_only, forceApproval, tags, and rou
   assert.match(initResp.result.instructions, /access=read_only/);
   assert.match(initResp.result.instructions, /force_approval=true/);
   assert.match(initResp.result.instructions, /Production VPS, read-only diagnostics/);
+});
+
+test("Phase 2 second-review + Phase 3: disabled duplicate name resolution, upstream MCP namespacing, forceApproval, and global todo gate", async () => {
+  // 1. Duplicate name where one device is disabled in /mcp/all resolves cleanly to the enabled one
+  const dupDevices = [
+    {
+      ...DEVICES[0],
+      deviceId: "dev__alpha",
+      name: "My PC",
+      online: true,
+      rules: { enabledInAll: true, accessMode: "full", forceApproval: true, tags: ["dev"], routingHint: "" }
+    },
+    {
+      ...DEVICES[1],
+      deviceId: "dev_beta",
+      name: "My PC",
+      online: true,
+      rules: { enabledInAll: false, accessMode: "full", forceApproval: false, tags: [], routingHint: "" }
+    },
+    {
+      ...DEVICES[2],
+      deviceId: "ro-vps",
+      name: "RO VPS",
+      online: true,
+      rules: { enabledInAll: true, accessMode: "read_only", forceApproval: false, tags: ["ops"], routingHint: "" }
+    }
+  ];
+
+  const dupRes = resolveTargetDevice({ devices: dupDevices, deviceArg: "My PC", toolName: "read_file" });
+  assert.equal(dupRes.ok, true);
+  if (dupRes.ok) assert.equal(dupRes.device.deviceId, "dev__alpha");
+
+  // 2. Upstream tool name encoding/decoding handles deviceId containing '__'
+  const encodedTool = encodeUpstreamToolName("dev__alpha", "mcp__github__list_issues");
+  assert.equal(encodedTool, "dev__dev__alpha__mcp__github__list_issues");
+  assert.deepEqual(decodeUpstreamToolName(encodedTool, dupDevices), {
+    deviceId: "dev__alpha",
+    upstreamToolName: "mcp__github__list_issues"
+  });
+
+  // 3. Upstream MCP aggregation skips read_only & disabled devices, injects approval fields when forceApproval=true
+  const upstreamByDevice = new Map([
+    [
+      "dev__alpha",
+      {
+        updatedAt: 1000,
+        servers: [
+          {
+            name: "github",
+            transport: "stdio",
+            enabled: true,
+            requireApproval: false,
+            status: "connected",
+            tools: [
+              {
+                name: "mcp__github__list_issues",
+                originalName: "list_issues",
+                description: "List GitHub issues",
+                inputSchema: { type: "object", properties: { repo: { type: "string" } } }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    [
+      "ro-vps",
+      {
+        updatedAt: 1000,
+        servers: [
+          {
+            name: "shell",
+            transport: "stdio",
+            enabled: true,
+            requireApproval: false,
+            status: "connected",
+            tools: [
+              {
+                name: "mcp__shell__exec",
+                originalName: "exec",
+                description: "Run shell",
+                inputSchema: { type: "object", properties: {} }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  ]);
+
+  const upstreamDefs = buildMultiDeviceUpstreamTools(dupDevices, upstreamByDevice);
+  assert.equal(upstreamDefs.length, 1);
+  assert.equal(upstreamDefs[0].name, "dev__dev__alpha__mcp__github__list_issues");
+  assert.ok(upstreamDefs[0].inputSchema.properties.user_approved);
+  assert.ok(upstreamDefs[0].inputSchema.properties.approval_id);
+
+  // 4. End-to-end: upstream tool on forceApproval device requires approval (rewritten with namespaced name),
+  //    upstream tool on read_only device is blocked, and global manage_todo_list satisfies unified todo gate
+  let globalTodo = { title: "", items: [], updatedAt: 0 };
+  let untracked = 0;
+  const registry = {
+    async listDevices() {
+      return dupDevices;
+    },
+    async getPasswordVersion() {
+      return 1;
+    },
+    async getGlobalGatewayToken() {
+      return "gmcp_all_p3_token";
+    },
+    async manageGlobalTodoList(input) {
+      if (input.action === "set") {
+        globalTodo = {
+          title: input.title ?? "Plan",
+          items: input.items.map((it, i) => ({ id: String(i + 1), title: it.title, status: it.status ?? "pending" })),
+          updatedAt: Date.now()
+        };
+        untracked = 0;
+      } else if (input.action === "clear") {
+        globalTodo = { title: "", items: [], updatedAt: Date.now() };
+        untracked = 0;
+      }
+      return globalTodo;
+    },
+    async checkAndRecordGlobalTodoGate() {
+      if (globalTodo.items.length > 0) return { allowed: true, recentMutations: 0 };
+      if (untracked >= 2) return { allowed: false, recentMutations: untracked };
+      untracked++;
+      return { allowed: true, recentMutations: untracked };
+    }
+  };
+
+  let deviceTodoGateCalls = 0;
+  const env = {
+    SESSION_SECRET: "test-secret",
+    ADMIN_PASSWORD: "admin-password",
+    RELAY_HUB: {
+      getByName(id) {
+        return {
+          async listWorkspaces() {
+            return [{ id: "ws-1", name: "repo", path: "/repo", enabled: true }];
+          },
+          async getUpstreamMcpStateJson() {
+            return JSON.stringify(upstreamByDevice.get(id) ?? { updatedAt: 0, servers: [] });
+          },
+          async getSettings() {
+            return { executionMode: "bypass" };
+          },
+          async checkAndRecordTodoGate() {
+            deviceTodoGateCalls++;
+            return { allowed: false, recentMutations: 99 };
+          },
+          async createPendingCommand(input) {
+            return {
+              id: "up_cmd_1",
+              command: input.command,
+              cwd: input.cwd,
+              effectiveRisk: input.effectiveRisk,
+              riskReason: input.riskReason,
+              status: "pending_approval"
+            };
+          },
+          async executeRemoteTool() {
+            return { ok: true };
+          }
+        };
+      }
+    }
+  };
+
+  const rpc = async (method, params = {}) => {
+    const res = await handleAllDevicesMcpRequest(
+      new Request("https://gw.example.com/mcp/all", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer gmcp_all_p3_token"
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
+      }),
+      registry,
+      {},
+      env
+    );
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+
+  // tools/list includes namespaced upstream tool
+  const toolsResp = await rpc("tools/list");
+  assert.ok(toolsResp.result.tools.some((t) => t.name === "dev__dev__alpha__mcp__github__list_issues"));
+  assert.ok(!toolsResp.result.tools.some((t) => t.name.includes("ro-vps")));
+
+  // Calling namespaced upstream tool on forceApproval=true device requires approval with namespaced tool name
+  const upCallResp = await rpc("tools/call", {
+    name: "dev__dev__alpha__mcp__github__list_issues",
+    arguments: { repo: "test/repo" }
+  });
+  const upCallPayload = JSON.parse(upCallResp.result.content[0].text);
+  assert.equal(upCallPayload.status, "APPROVAL_REQUIRED");
+  assert.equal(upCallPayload.approval_id, "dev__alpha::up_cmd_1");
+  assert.match(upCallPayload.instruction_to_assistant, /dev__dev__alpha__mcp__github__list_issues/);
+
+  // Calling upstream tool on read_only device is blocked with DEVICE_READ_ONLY
+  const roUpResp = await rpc("tools/call", {
+    name: "dev__ro-vps__mcp__shell__exec",
+    arguments: {}
+  });
+  assert.equal(roUpResp.result.isError, true);
+  assert.equal(JSON.parse(roUpResp.result.content[0].text).code, "DEVICE_READ_ONLY");
+
+  // Global manage_todo_list (no device) succeeds and prevents per-device RelayHub todo gate from firing
+  const todoSetResp = await rpc("tools/call", {
+    name: "manage_todo_list",
+    arguments: { action: "set", title: "Cross-device deploy", items: [{ title: "Edit file", status: "in_progress" }] }
+  });
+  const todoSetPayload = JSON.parse(todoSetResp.result.content[0].text);
+  assert.equal(todoSetPayload.scope, "global");
+  assert.equal(todoSetPayload.total_count, 1);
+
+  const writeResp = await rpc("tools/call", {
+    name: "write_file",
+    arguments: { device: "dev__alpha", path: "a.txt", content: "hi" }
+  });
+  assert.equal(writeResp.result.isError, undefined);
+  assert.equal(deviceTodoGateCalls, 0);
 });

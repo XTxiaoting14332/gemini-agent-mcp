@@ -3,12 +3,14 @@ import {
   type DeviceRoutingRule,
   type DeviceSummary,
   type McpToolDefinition,
+  type UpstreamMcpState,
   type Workspace
 } from "@gemini-mcp/shared";
 import type { McpToolCallResult } from "./mcp.js";
 
 export const ALL_DEVICES_ID = "all";
 export const SCOPED_ID_SEPARATOR = "::";
+export const UPSTREAM_TOOL_PREFIX = "dev__";
 
 export const MUTATING_TOOLS = new Set([
   "write_file",
@@ -97,6 +99,32 @@ export function decodeScopedId(scopedId: string): { deviceId: string; rawId: str
   return { deviceId, rawId };
 }
 
+export function encodeUpstreamToolName(deviceId: string, upstreamToolName: string): string {
+  return `${UPSTREAM_TOOL_PREFIX}${deviceId}__${upstreamToolName}`;
+}
+
+export function decodeUpstreamToolName(
+  toolName: string,
+  devices: DeviceSummary[]
+): { deviceId: string; upstreamToolName: string } | null {
+  if (!toolName.startsWith(UPSTREAM_TOOL_PREFIX)) {
+    return null;
+  }
+  const rest = toolName.slice(UPSTREAM_TOOL_PREFIX.length);
+  // Sort descending by deviceId length so longer deviceIds match first (handles deviceIds containing '__')
+  const sorted = [...devices].sort((a, b) => b.deviceId.length - a.deviceId.length);
+  for (const dev of sorted) {
+    const prefix = `${dev.deviceId}__`;
+    if (rest.startsWith(prefix) && rest.length > prefix.length) {
+      return {
+        deviceId: dev.deviceId,
+        upstreamToolName: rest.slice(prefix.length)
+      };
+    }
+  }
+  return null;
+}
+
 export interface DeviceCandidateSummary {
   device_id: string;
   name: string;
@@ -179,7 +207,8 @@ export function formatDevicesHint(
 function checkDeviceToolPolicy(
   target: DeviceSummary,
   toolName: string,
-  exposedDevices: DeviceSummary[]
+  exposedDevices: DeviceSummary[],
+  isUpstreamTool = false
 ): DeviceResolutionResult | null {
   const rules = getEffectiveDeviceRules(target);
   if (!rules.enabledInAll || rules.accessMode === "disabled") {
@@ -198,7 +227,7 @@ function checkDeviceToolPolicy(
       candidates: exposedDevices.filter((d) => d.online).map(toCandidateSummary)
     };
   }
-  if (rules.accessMode === "read_only" && READ_ONLY_BLOCKED_TOOLS.has(toolName)) {
+  if (rules.accessMode === "read_only" && (isUpstreamTool || READ_ONLY_BLOCKED_TOOLS.has(toolName))) {
     return {
       ok: false,
       code: "DEVICE_READ_ONLY",
@@ -217,17 +246,18 @@ export function resolveTargetDevice(params: {
   workspaceArg?: unknown;
   workspacesByDevice?: Map<string, Workspace[]>;
   toolName: string;
+  isUpstreamTool?: boolean;
 }): DeviceResolutionResult {
-  const { devices, deviceArg, workspaceArg, workspacesByDevice, toolName } = params;
+  const { devices, deviceArg, workspaceArg, workspacesByDevice, toolName, isUpstreamTool = false } = params;
   const rawDevice = typeof deviceArg === "string" ? deviceArg.trim() : "";
   const rawWorkspace = typeof workspaceArg === "string" ? workspaceArg.trim() : "";
   const exposedDevices = devices.filter(isDeviceExposedInAll);
   const onlineExposed = exposedDevices.filter((d) => d.online);
-  const isMutating = MUTATING_TOOLS.has(toolName);
+  const isMutating = isUpstreamTool || MUTATING_TOOLS.has(toolName);
 
   if (rawDevice) {
     const exactId = devices.find((d) => d.deviceId === rawDevice);
-    const matchedList = exactId
+    let matchedList = exactId
       ? [exactId]
       : (() => {
           const lower = rawDevice.toLowerCase();
@@ -237,6 +267,14 @@ export function resolveTargetDevice(params: {
           if (byName.length > 0) return byName;
           return devices.filter((d) => d.hostname && d.hostname.toLowerCase() === lower);
         })();
+
+    // If multiple devices share the same name/hostname but only one is exposed in /mcp/all, resolve cleanly
+    if (matchedList.length > 1) {
+      const exposedMatches = matchedList.filter(isDeviceExposedInAll);
+      if (exposedMatches.length === 1) {
+        matchedList = exposedMatches;
+      }
+    }
 
     if (matchedList.length === 0) {
       return {
@@ -257,7 +295,7 @@ export function resolveTargetDevice(params: {
     }
 
     const target = matchedList[0]!;
-    const policyErr = checkDeviceToolPolicy(target, toolName, exposedDevices);
+    const policyErr = checkDeviceToolPolicy(target, toolName, exposedDevices, isUpstreamTool);
     if (policyErr) {
       return policyErr;
     }
@@ -297,7 +335,7 @@ export function resolveTargetDevice(params: {
     });
     if (matchingDevices.length === 1) {
       const target = matchingDevices[0]!;
-      const policyErr = checkDeviceToolPolicy(target, toolName, exposedDevices);
+      const policyErr = checkDeviceToolPolicy(target, toolName, exposedDevices, isUpstreamTool);
       if (policyErr) return policyErr;
       return {
         ok: true,
@@ -321,7 +359,7 @@ export function resolveTargetDevice(params: {
   // - it is a read-only / non-mutating tool and only 1 exposed device is online
   if (onlineExposed.length === 1 && (exposedDevices.length === 1 || !isMutating)) {
     const target = onlineExposed[0]!;
-    const policyErr = checkDeviceToolPolicy(target, toolName, exposedDevices);
+    const policyErr = checkDeviceToolPolicy(target, toolName, exposedDevices, isUpstreamTool);
     if (policyErr) return policyErr;
     return {
       ok: true,
@@ -354,9 +392,69 @@ export const LIST_DEVICES_TOOL: McpToolDefinition = {
   }
 };
 
+export function buildMultiDeviceUpstreamTools(
+  devices: DeviceSummary[],
+  upstreamByDevice: Map<string, UpstreamMcpState>
+): McpToolDefinition[] {
+  const defs: McpToolDefinition[] = [];
+  const seen = new Set<string>();
+
+  for (const dev of devices) {
+    if (!dev.online || !isDeviceExposedInAll(dev)) continue;
+    const rules = getEffectiveDeviceRules(dev);
+    // Do not expose mounted upstream MCP tools on read_only devices to preserve strict read-only boundary
+    if (rules.accessMode === "read_only") continue;
+
+    const state = upstreamByDevice.get(dev.deviceId);
+    if (!state || !Array.isArray(state.servers)) continue;
+
+    for (const srv of state.servers) {
+      if (!srv.enabled) continue;
+      for (const tool of srv.tools) {
+        const namespaced = encodeUpstreamToolName(dev.deviceId, tool.name);
+        if (seen.has(namespaced)) continue;
+        seen.add(namespaced);
+
+        const baseSchema =
+          tool.inputSchema && typeof tool.inputSchema === "object"
+            ? { ...tool.inputSchema }
+            : { type: "object", properties: {} };
+
+        const needsApprovalFields = srv.requireApproval || rules.forceApproval;
+        if (needsApprovalFields) {
+          const props =
+            baseSchema.properties && typeof baseSchema.properties === "object"
+              ? { ...(baseSchema.properties as Record<string, unknown>) }
+              : {};
+          props.user_approved = {
+            type: "boolean",
+            description: "Set to true ONLY after the user explicitly replied '允许' in the conversation."
+          };
+          props.approval_id = {
+            type: "string",
+            description: "Approval ID returned by the prior APPROVAL_REQUIRED response."
+          };
+          baseSchema.properties = props;
+        }
+
+        const prefixDesc = `[Device: ${dev.deviceId} (${dev.name}) · MCP: ${srv.name}]`;
+        const approvalSuffix = needsApprovalFields ? " (Requires user approval.)" : "";
+        defs.push({
+          name: namespaced,
+          description: `${prefixDesc} ${tool.description}${approvalSuffix}`,
+          inputSchema: baseSchema
+        });
+      }
+    }
+  }
+
+  return defs;
+}
+
 export function buildMultiDeviceTools(
   devices: DeviceSummary[],
-  workspacesByDevice: Map<string, Workspace[]>
+  workspacesByDevice: Map<string, Workspace[]>,
+  upstreamByDevice?: Map<string, UpstreamMcpState>
 ): McpToolDefinition[] {
   const exposed = devices.filter(isDeviceExposedInAll);
   const devicesHint = formatDevicesHint(exposed, workspacesByDevice);
@@ -377,9 +475,12 @@ export function buildMultiDeviceTools(
       existingRequired.unshift("device");
     }
 
-    const deviceParamDesc = isOptionalDevice
-      ? `Optional target device (device_id, name, or hostname). Omit on read-only aggregate tools to query all online devices, or omit when passing a device-scoped approval_id/job_id. Devices: ${devicesHint}`
-      : `Target device identifier (device_id, name, or hostname). Call list_devices first if unsure. Devices: ${devicesHint}`;
+    const deviceParamDesc =
+      tool.name === "manage_todo_list"
+        ? `Optional target device. Omit to manage the unified cross-device global todo list; specify a device to manage that device's WebUI todo list. Devices: ${devicesHint}`
+        : isOptionalDevice
+          ? `Optional target device (device_id, name, or hostname). Omit on read-only aggregate tools to query all online devices, or omit when passing a device-scoped approval_id/job_id. Devices: ${devicesHint}`
+          : `Target device identifier (device_id, name, or hostname). Call list_devices first if unsure. Devices: ${devicesHint}`;
 
     const suffix = `\n[Multi-Device Gateway] Devices: ${devicesHint}`;
 
@@ -400,7 +501,11 @@ export function buildMultiDeviceTools(
     };
   });
 
-  return [LIST_DEVICES_TOOL, ...builtIns];
+  const upstreamDefs = upstreamByDevice
+    ? buildMultiDeviceUpstreamTools(exposed, upstreamByDevice)
+    : [];
+
+  return [LIST_DEVICES_TOOL, ...builtIns, ...upstreamDefs];
 }
 
 export function buildMultiDeviceInstructions(
@@ -424,11 +529,11 @@ export function buildMultiDeviceInstructions(
     "Unified multi-device local-machine coding harness connected via WebSocket Relay (/mcp/all).",
     "Multi-device routing rules:",
     "1. Call list_devices first whenever you are unsure which machine has the target repository, OS, or tool.",
-    "2. Always pass the 'device' parameter (device_id, name, or hostname) for workspace, file, git, skill, and command operations.",
-    "3. Strictly respect each device's access_mode ('read_only' devices forbid writes/commands), force_approval policy, tags, and routing_hint.",
+    "2. Always pass the 'device' parameter (device_id, name, or hostname) for workspace, file, git, skill, and command operations. Mounted local upstream MCP tools are namespaced as dev__<deviceId>__<tool>.",
+    "3. Strictly respect each device's access_mode ('read_only' devices forbid writes, commands, and upstream MCP calls), force_approval policy, tags, and routing_hint.",
     "4. Never guess or silently switch devices for mutating operations (write_file, edit_file, delete_file, run_command, start_background_command). If the user's target device is ambiguous, ask the user before acting.",
-    "5. Keep device-scoped approval_id and job_id values verbatim when following up with run_command, start_background_command, reject_command, get_command_output, or kill_command.",
-    "6. Simple 1-2 step tasks need no todo list; for multi-step/long tasks (3+ steps, multi-file changes, refactors), create a checklist with manage_todo_list (action='set') on the target device, update as you progress, and call action='clear' when finished. Whenever run_command or start_background_command returns APPROVAL_REQUIRED, ask the user to reply '允许' or '拒绝'.",
+    "5. Keep device-scoped approval_id and job_id values verbatim when following up with run_command, start_background_command, reject_command, get_command_output, kill_command, or upstream MCP tools.",
+    "6. Simple 1-2 step tasks need no todo list; for multi-step/long tasks (3+ steps, multi-file or cross-device changes), call manage_todo_list (action='set', omitting 'device' for the unified cross-device checklist), update as you progress, and call action='clear' when finished. Whenever a tool returns APPROVAL_REQUIRED, ask the user to reply '允许' or '拒绝'.",
     "",
     `Active devices summary: ${devicesHint}`,
     ...(ruleLines ? ["", "Per-device rules:", ruleLines] : [])
@@ -438,7 +543,8 @@ export function buildMultiDeviceInstructions(
 export function rewriteResultWithScopedIds(
   toolName: string,
   deviceId: string,
-  result: McpToolCallResult
+  result: McpToolCallResult,
+  options?: { rawToolName?: string }
 ): McpToolCallResult {
   if (!result.content || result.content.length === 0) {
     return result;
@@ -474,7 +580,10 @@ export function rewriteResultWithScopedIds(
 
     if (typeof obj.instruction_to_assistant === "string") {
       let updatedInstruction = obj.instruction_to_assistant.split(rawApprovalId).join(scopedApprovalId);
-      if (!updatedInstruction.includes(`device="${deviceId}"`)) {
+      if (options?.rawToolName && options.rawToolName !== toolName) {
+        updatedInstruction = updatedInstruction.split(options.rawToolName).join(toolName);
+      }
+      if (!options?.rawToolName && !updatedInstruction.includes(`device="${deviceId}"`)) {
         updatedInstruction += ` Target device: device="${deviceId}".`;
       }
       obj.instruction_to_assistant = updatedInstruction;
@@ -489,7 +598,7 @@ export function rewriteResultWithScopedIds(
   if (MUTATING_TOOLS.has(toolName)) {
     if (obj.status === "TODO_LIST_REQUIRED" && typeof obj.instruction_to_assistant === "string") {
       if (!obj.instruction_to_assistant.includes(`device="${deviceId}"`)) {
-        obj.instruction_to_assistant += ` Pass device="${deviceId}" when calling manage_todo_list.`;
+        obj.instruction_to_assistant += ` Call manage_todo_list (omitting 'device' for the unified cross-device checklist, or pass device="${deviceId}").`;
         mutated = true;
       }
     }
