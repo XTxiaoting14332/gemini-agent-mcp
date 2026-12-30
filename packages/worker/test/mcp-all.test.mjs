@@ -370,3 +370,267 @@ test("handleAllDevicesMcpRequest end-to-end auth, aggregation, and scoped approv
     reason: "user denied"
   });
 });
+
+test("Phase 1 second-review fixes: /all WWW-Authenticate, RFC 8414 /all metadata, client_credentials all, write_file TODO rewrite", async () => {
+  const registry = {
+    async listDevices() {
+      return DEVICES;
+    },
+    async getPasswordVersion() {
+      return 3;
+    },
+    async getGlobalGatewayToken() {
+      return "gmcp_all_secret";
+    },
+    async verifyAdminPassword(pw) {
+      return { ok: pw === "admin-pw", configured: true, passwordVersion: 3 };
+    }
+  };
+  const env = {
+    SESSION_SECRET: "test-secret",
+    ADMIN_PASSWORD: "admin-pw",
+    RELAY_HUB: {
+      getByName(id) {
+        throw new Error(`RelayHub should NOT be instantiated for ${id}`);
+      }
+    }
+  };
+
+  // 1. /all returns resource_metadata pointing to /.well-known/oauth-protected-resource/all
+  const unauthAll = await handleAllDevicesMcpRequest(
+    new Request("https://gw.example.com/all", { method: "POST", body: "{}" }),
+    registry,
+    {},
+    env
+  );
+  assert.equal(unauthAll.status, 401);
+  assert.match(
+    unauthAll.headers.get("WWW-Authenticate") ?? "",
+    /\/\.well-known\/oauth-protected-resource\/all"/
+  );
+
+  // 2. RFC 8414 /.well-known/oauth-authorization-server/all resolves issuer to /oauth/d/all
+  const asUrl = new URL("https://gw.example.com/.well-known/oauth-authorization-server/all");
+  const asRes = await handleOAuthAndMetadata(new Request(asUrl), env, registry, asUrl, {});
+  assert.ok(asRes);
+  const asJson = await asRes.json();
+  assert.equal(asJson.issuer, "https://gw.example.com/oauth/d/all");
+
+  // 3. client_credentials on /oauth/d/all/token issues all-scope token without touching RelayHub("all")
+  const tokUrl = new URL("https://gw.example.com/oauth/d/all/token");
+  const tokRes = await handleOAuthAndMetadata(
+    new Request(tokUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: "grant_type=client_credentials&client_id=all&client_secret=gmcp_all_secret"
+    }),
+    env,
+    registry,
+    tokUrl,
+    {}
+  );
+  assert.ok(tokRes);
+  assert.equal(tokRes.status, 200);
+  const tokJson = await tokRes.json();
+  assert.match(tokJson.access_token, /^gmcp_oauth_/);
+
+  // 4. write_file TODO_LIST_REQUIRED instruction gets device="..." appended
+  const todoRes = rewriteResultWithScopedIds("write_file", "win-dev", {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          status: "TODO_LIST_REQUIRED",
+          instruction_to_assistant: "STOP. Call manage_todo_list first."
+        })
+      }
+    ]
+  });
+  const todoParsed = JSON.parse(todoRes.content[0].text);
+  assert.match(todoParsed.instruction_to_assistant, /device="win-dev"/);
+});
+
+test("Phase 2 rule engine: enabledInAll, read_only, forceApproval, tags, and routingHint enforcement", async () => {
+  const ruledDevices = [
+    {
+      ...DEVICES[0],
+      rules: {
+        enabledInAll: true,
+        accessMode: "full",
+        forceApproval: true,
+        tags: ["dev", "windows"],
+        routingHint: "Primary Windows workstation for Go/Node builds"
+      }
+    },
+    {
+      ...DEVICES[1],
+      rules: {
+        enabledInAll: true,
+        accessMode: "read_only",
+        forceApproval: false,
+        tags: ["ops", "prod"],
+        routingHint: "Production VPS, read-only diagnostics"
+      }
+    },
+    {
+      ...DEVICES[2],
+      online: true,
+      rules: {
+        enabledInAll: false,
+        accessMode: "full",
+        forceApproval: false,
+        tags: ["private"],
+        routingHint: "Hidden from /mcp/all"
+      }
+    }
+  ];
+
+  // resolveTargetDevice blocks disabled device
+  const rDisabled = resolveTargetDevice({
+    devices: ruledDevices,
+    deviceArg: "mac-offline",
+    toolName: "read_file"
+  });
+  assert.equal(rDisabled.ok, false);
+  if (!rDisabled.ok) assert.equal(rDisabled.code, "DEVICE_DISABLED_IN_ALL");
+
+  // resolveTargetDevice allows read_file on read_only device, blocks write_file & run_command
+  const rRoRead = resolveTargetDevice({
+    devices: ruledDevices,
+    deviceArg: "gcp-vps",
+    toolName: "read_file"
+  });
+  assert.equal(rRoRead.ok, true);
+
+  const rRoWrite = resolveTargetDevice({
+    devices: ruledDevices,
+    deviceArg: "gcp-vps",
+    toolName: "write_file"
+  });
+  assert.equal(rRoWrite.ok, false);
+  if (!rRoWrite.ok) assert.equal(rRoWrite.code, "DEVICE_READ_ONLY");
+
+  const rRoCmd = resolveTargetDevice({
+    devices: ruledDevices,
+    deviceArg: "gcp-vps",
+    toolName: "run_command"
+  });
+  assert.equal(rRoCmd.ok, false);
+  if (!rRoCmd.ok) assert.equal(rRoCmd.code, "DEVICE_READ_ONLY");
+
+  // End-to-end: forceApproval overrides bypass + safe risk on win-dev, and hidden device is absent from list_devices
+  let bypassedCount = 0;
+  const hubMap = new Map([
+    [
+      "win-dev",
+      {
+        async listWorkspaces() {
+          return WORKSPACES_BY_DEVICE.get("win-dev") ?? [];
+        },
+        async getSettings() {
+          return { executionMode: "bypass" };
+        },
+        async checkAndRecordTodoGate() {
+          return { allowed: true, recentMutations: 0 };
+        },
+        async runAndRecordCommand() {
+          bypassedCount++;
+          return { id: "cmd_bypass", status: "completed", exitCode: 0, stdout: "", stderr: "", cwd: "D:\\Codex\\gemini-agent-mcp", durationMs: 5 };
+        },
+        async createPendingCommand(input) {
+          return {
+            id: "cmd_forced_1",
+            command: input.command,
+            cwd: input.cwd,
+            effectiveRisk: input.effectiveRisk,
+            riskReason: input.riskReason,
+            status: "pending_approval"
+          };
+        },
+        async recordActivity() {}
+      }
+    ],
+    [
+      "gcp-vps",
+      {
+        async listWorkspaces() {
+          return WORKSPACES_BY_DEVICE.get("gcp-vps") ?? [];
+        }
+      }
+    ]
+  ]);
+
+  const registry = {
+    async listDevices() {
+      return ruledDevices;
+    },
+    async getPasswordVersion() {
+      return 1;
+    },
+    async getGlobalGatewayToken() {
+      return "gmcp_all_rule_token";
+    }
+  };
+  const env = {
+    SESSION_SECRET: "test-secret",
+    ADMIN_PASSWORD: "admin-password",
+    RELAY_HUB: {
+      getByName(id) {
+        const hub = hubMap.get(id);
+        if (!hub) throw new Error(`Unexpected RelayHub DO lookup: ${id}`);
+        return hub;
+      }
+    }
+  };
+
+  const rpc = async (method, params = {}) => {
+    const res = await handleAllDevicesMcpRequest(
+      new Request("https://gw.example.com/mcp/all", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer gmcp_all_rule_token"
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
+      }),
+      registry,
+      {},
+      env
+    );
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+
+  // list_devices omits mac-offline (enabledInAll=false) and exposes tags/routing_hint/access_mode
+  const listResp = await rpc("tools/call", { name: "list_devices", arguments: {} });
+  const listPayload = JSON.parse(listResp.result.content[0].text);
+  assert.equal(listPayload.total_devices, 2);
+  assert.equal(listPayload.devices.some((d) => d.device_id === "mac-offline"), false);
+  const winEntry = listPayload.devices.find((d) => d.device_id === "win-dev");
+  assert.equal(winEntry.force_approval, true);
+  assert.deepEqual(winEntry.tags, ["dev", "windows"]);
+  assert.match(winEntry.routing_hint, /Primary Windows workstation/);
+
+  // run_command with safe command on bypass device STILL requires approval because forceApproval=true
+  const runResp = await rpc("tools/call", {
+    name: "run_command",
+    arguments: {
+      device: "win-dev",
+      workspace: "gemini-agent-mcp",
+      command: "git status",
+      risk_level: "safe",
+      risk_reason: "read-only git status"
+    }
+  });
+  const runPayload = JSON.parse(runResp.result.content[0].text);
+  assert.equal(bypassedCount, 0);
+  assert.equal(runPayload.status, "APPROVAL_REQUIRED");
+  assert.equal(runPayload.approval_id, "win-dev::cmd_forced_1");
+
+  // initialize instructions include per-device rules
+  const initResp = await rpc("initialize", { protocolVersion: "2025-11-25" });
+  assert.match(initResp.result.instructions, /access=read_only/);
+  assert.match(initResp.result.instructions, /force_approval=true/);
+  assert.match(initResp.result.instructions, /Production VPS, read-only diagnostics/);
+});

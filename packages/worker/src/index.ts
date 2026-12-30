@@ -380,6 +380,10 @@ async function handleApiRequest(
     return Response.json(await registry.rotateClientToken());
   }
 
+  if (path === "/api/global-settings/rotate-global-gateway-token" && request.method === "POST") {
+    return Response.json(await registry.rotateGlobalGatewayToken());
+  }
+
   if (path === "/api/devices" && request.method === "GET") {
     const devices = await registry.listDevices();
     return Response.json({ devices });
@@ -398,6 +402,33 @@ async function handleApiRequest(
       return Response.json({ error: "Device not found" }, { status: 404 });
     }
     return Response.json({ ok: true });
+  }
+
+  const deviceRulesMatch = path.match(/^\/api\/devices\/([^/]+)\/rules$/);
+  if (deviceRulesMatch?.[1] && request.method === "PATCH") {
+    const deviceId = sanitizeDeviceId(decodeURIComponent(deviceRulesMatch[1]));
+    if (!deviceId) {
+      return Response.json({ error: "Invalid device ID" }, { status: 400 });
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+    }
+    const updated = await registry.updateDeviceRules(deviceId, {
+      ...(typeof body.enabledInAll === "boolean" ? { enabledInAll: body.enabledInAll } : {}),
+      ...(body.accessMode === "full" || body.accessMode === "read_only" || body.accessMode === "disabled"
+        ? { accessMode: body.accessMode }
+        : {}),
+      ...(typeof body.forceApproval === "boolean" ? { forceApproval: body.forceApproval } : {}),
+      ...(Array.isArray(body.tags) ? { tags: body.tags.filter((t): t is string => typeof t === "string") } : {}),
+      ...(typeof body.routingHint === "string" ? { routingHint: body.routingHint } : {})
+    });
+    if (!updated) {
+      return Response.json({ error: "Device not found" }, { status: 404 });
+    }
+    return Response.json({ device: updated });
   }
 
   const deviceScopedMatch = path.match(/^\/api\/devices\/([^/]+)(\/.*)$/);

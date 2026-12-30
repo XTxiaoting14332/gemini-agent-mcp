@@ -747,6 +747,11 @@ export default function App() {
               globalSettings={globalSettings}
               onSettingsUpdated={setSettings}
               onGlobalSettingsUpdated={setGlobalSettings}
+              onDeviceUpdated={(updated) =>
+                setDevices((prev) =>
+                  prev.map((d) => (d.deviceId === updated.deviceId ? updated : d))
+                )
+              }
             />
           )}
         </main>

@@ -179,10 +179,17 @@ export function getPublicOrigin(request: Request, url: URL): string {
   return url.origin;
 }
 
-export function buildWwwAuthenticateHeader(origin: string, deviceId?: string): string {
-  const resourceMetaUrl = deviceId
-    ? `${origin}/.well-known/oauth-protected-resource/mcp/${encodeURIComponent(deviceId)}`
-    : `${origin}/.well-known/oauth-protected-resource`;
+export function buildWwwAuthenticateHeader(
+  origin: string,
+  deviceId?: string,
+  resourcePath?: string
+): string {
+  const normalizedResourcePath = resourcePath?.replace(/\/+$/, "");
+  const resourceMetaUrl = normalizedResourcePath
+    ? `${origin}/.well-known/oauth-protected-resource${normalizedResourcePath}`
+    : deviceId
+      ? `${origin}/.well-known/oauth-protected-resource/mcp/${encodeURIComponent(deviceId)}`
+      : `${origin}/.well-known/oauth-protected-resource`;
   return `Bearer resource_metadata="${resourceMetaUrl}"`;
 }
 
@@ -556,7 +563,7 @@ export async function handleOAuthAndMetadata(
       const devFromSub =
         sub.match(/^\/oauth\/d\/([a-zA-Z0-9_-]{3,64})(?:\/|$)/)?.[1] ??
         sub.match(/^\/mcp\/([a-zA-Z0-9_-]{3,64})(?:\/|$)/)?.[1] ??
-        null;
+        (/^\/all(?:\/|$)/.test(sub) ? "all" : null);
       scopedDeviceId = devFromSub;
     }
     const issuerBase = scopedDeviceId
@@ -949,7 +956,50 @@ export async function handleOAuthAndMetadata(
     }
 
     if (grantType === "client_credentials") {
-      const targetDeviceId = clientId || extractDeviceIdFromResource(params.get("resource")) || "";
+      const resourceParam = params.get("resource");
+      const isAllClient =
+        pathDeviceId === "all" ||
+        clientId === "all" ||
+        isAllDevicesResource(resourceParam);
+      if (isAllClient) {
+        if (!clientSecret) {
+          return Response.json({ error: "invalid_client" }, { status: 401, headers: corsHeaders });
+        }
+        const globalGatewayToken = await registry.getGlobalGatewayToken();
+        let okAll = await constantTimeEquals(clientSecret, globalGatewayToken);
+        if (!okAll) {
+          const adminCheck = await registry.verifyAdminPassword(clientSecret);
+          okAll = adminCheck.ok;
+        }
+        if (!okAll) {
+          return Response.json({ error: "invalid_client" }, { status: 401, headers: corsHeaders });
+        }
+        const pwVersion = await registry.getPasswordVersion();
+        const now = Math.floor(Date.now() / 1000);
+        const accessToken = `gmcp_oauth_${await signPayload(
+          {
+            kind: "access",
+            deviceId: "all",
+            scopeMode: "all",
+            pwVersion,
+            clientId: clientId || "all",
+            gwDigest: "",
+            exp: now + 60 * 60 * 24 * 7
+          } satisfies OAuthTokenPayload,
+          env
+        )}`;
+        return Response.json(
+          {
+            access_token: accessToken,
+            token_type: "Bearer",
+            expires_in: 60 * 60 * 24 * 7,
+            scope: "mcp:tools mcp:resources"
+          },
+          { headers: { ...corsHeaders, "Cache-Control": "no-store" } }
+        );
+      }
+
+      const targetDeviceId = pathDeviceId || clientId || extractDeviceIdFromResource(resourceParam) || "";
       if (!targetDeviceId || !clientSecret) {
         return Response.json({ error: "invalid_client" }, { status: 401, headers: corsHeaders });
       }
