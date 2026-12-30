@@ -172,11 +172,101 @@ function walkFiles(
   }
 }
 
+function execProcess(
+  command: string,
+  args: string[],
+  cwd: string,
+  timeoutMs: number
+): Promise<{ exitCode: number; stdout: string; stderr: string; durationMs: number }> {
+  const start = Date.now();
+  return new Promise((resolve) => {
+    const child = spawn(command, args, {
+      cwd,
+      shell: false,
+      detached: process.platform !== "win32",
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    let hardTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanupTimers = () => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (hardTimer) clearTimeout(hardTimer);
+    };
+
+    const finish = (result: { exitCode: number; stdout: string; stderr: string; durationMs: number }) => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child, "SIGTERM");
+      killTimer = setTimeout(() => {
+        killProcessTree(child, "SIGKILL");
+      }, 500);
+      killTimer.unref();
+      hardTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish({
+          exitCode: 124,
+          stdout,
+          stderr: `${stderr}\n[Timed out after ${timeoutMs}ms]`.trim(),
+          durationMs: Date.now() - start
+        });
+      }, 3000);
+      hardTimer.unref();
+    }, timeoutMs);
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdout.length < MAX_CMD_OUTPUT_BYTES) {
+        stdout += chunk.toString("utf8");
+      }
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < MAX_CMD_OUTPUT_BYTES) {
+        stderr += chunk.toString("utf8");
+      }
+    });
+
+    child.on("error", (err) => {
+      finish({
+        exitCode: 1,
+        stdout,
+        stderr: `${stderr}\n${err.message}`.trim(),
+        durationMs: Date.now() - start
+      });
+    });
+
+    child.on("close", (code) => {
+      const durationMs = Date.now() - start;
+      const suffix = timedOut ? `\n[Timed out after ${timeoutMs}ms]` : "";
+      finish({
+        exitCode: timedOut ? 124 : (code ?? 1),
+        stdout,
+        stderr: `${stderr}${suffix}`.trim(),
+        durationMs
+      });
+    });
+  });
+}
+
 async function detectGitBranch(dirPath: string): Promise<string | null> {
   if (!fs.existsSync(dirPath)) {
     return null;
   }
-  const res = await execShellCommand("git rev-parse --abbrev-ref HEAD", dirPath, 4000);
+  const res = await execProcess("git", ["rev-parse", "--abbrev-ref", "HEAD"], dirPath, 4000);
   if (res.exitCode === 0) {
     const branch = res.stdout.trim();
     return branch || null;
@@ -618,7 +708,7 @@ export async function handleToolRequest(req: ToolRequestPayload): Promise<ToolRe
 
     if (tool === "git_status") {
       const target = resolveSafePath(args.path, args.workspace, workspaces);
-      const res = await execShellCommand("git status --short --branch", target.resolvedPath, 10_000);
+      const res = await execProcess("git", ["status", "--short", "--branch"], target.resolvedPath, 10_000);
       return {
         type: "tool_response",
         requestId,
@@ -630,11 +720,16 @@ export async function handleToolRequest(req: ToolRequestPayload): Promise<ToolRe
 
     if (tool === "git_diff") {
       const target = resolveSafePath(args.path, args.workspace, workspaces);
-      const stagedFlag = args.staged === true ? " --staged" : "";
       const stat = fs.statSync(target.resolvedPath);
       const cwd = stat.isDirectory() ? target.resolvedPath : path.dirname(target.resolvedPath);
-      const fileArg = stat.isFile() ? ` -- ${JSON.stringify(target.resolvedPath)}` : "";
-      const res = await execShellCommand(`git diff${stagedFlag}${fileArg}`, cwd, 15_000);
+      const gitArgs = ["diff"];
+      if (args.staged === true) {
+        gitArgs.push("--staged");
+      }
+      if (stat.isFile()) {
+        gitArgs.push("--", target.resolvedPath);
+      }
+      const res = await execProcess("git", gitArgs, cwd, 15_000);
       return {
         type: "tool_response",
         requestId,
