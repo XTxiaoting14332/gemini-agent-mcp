@@ -19,6 +19,8 @@ import {
   buildMultiDeviceInstructions,
   buildMultiDeviceTools,
   decodeScopedId,
+  getEffectiveDeviceRules,
+  isDeviceExposedInAll,
   resolveTargetDevice,
   rewriteResultWithScopedIds
 } from "./mcp-all-helpers.js";
@@ -52,7 +54,7 @@ async function fetchOnlineWorkspacesMap(
   devices: DeviceSummary[]
 ): Promise<Map<string, Workspace[]>> {
   const map = new Map<string, Workspace[]>();
-  const online = devices.filter((d) => d.online);
+  const online = devices.filter((d) => d.online && isDeviceExposedInAll(d));
   const settled = await Promise.allSettled(
     online.map(async (d) => {
       const hub = env.RELAY_HUB.getByName(d.deviceId);
@@ -75,17 +77,19 @@ async function handleMultiDeviceToolCall(
   args: Record<string, unknown>
 ): Promise<McpToolCallResult> {
   const devices = await registry.listDevices();
+  const exposedDevices = devices.filter(isDeviceExposedInAll);
 
   if (name === "list_devices") {
     const includeOffline = args.include_offline !== false;
-    const filtered = includeOffline ? devices : devices.filter((d) => d.online);
+    const filtered = includeOffline ? exposedDevices : exposedDevices.filter((d) => d.online);
     const workspacesMap = await fetchOnlineWorkspacesMap(env, filtered);
     return mcpTextResult({
       endpoint: "/mcp/all",
-      total_devices: devices.length,
-      online_devices: devices.filter((d) => d.online).length,
+      total_devices: exposedDevices.length,
+      online_devices: exposedDevices.filter((d) => d.online).length,
       devices: filtered.map((d) => {
         const ws = (workspacesMap.get(d.deviceId) ?? []).filter((w) => w.enabled);
+        const rules = getEffectiveDeviceRules(d);
         return {
           device_id: d.deviceId,
           name: d.name,
@@ -95,6 +99,10 @@ async function handleMultiDeviceToolCall(
           client_version: d.clientVersion ?? null,
           online: d.online,
           last_seen_at: d.lastSeenAt,
+          access_mode: rules.accessMode,
+          force_approval: rules.forceApproval,
+          tags: rules.tags,
+          routing_hint: rules.routingHint,
           workspaces: ws.map((w) => ({
             id: w.id,
             name: w.name,
@@ -108,14 +116,14 @@ async function handleMultiDeviceToolCall(
 
   const rawDeviceArg = typeof args.device === "string" ? args.device.trim() : "";
 
-  // Aggregate read-only tools across all online devices when 'device' is omitted
+  // Aggregate read-only tools across all online exposed devices when 'device' is omitted
   if (!rawDeviceArg && AGGREGATABLE_READ_TOOLS.has(name)) {
-    const online = devices.filter((d) => d.online);
+    const online = exposedDevices.filter((d) => d.online);
     if (online.length === 0) {
       return mcpTextResult(
         {
-          error: "No devices are currently online.",
-          devices: devices.map((d) => ({
+          error: "No devices enabled for /mcp/all are currently online.",
+          devices: exposedDevices.map((d) => ({
             device_id: d.deviceId,
             name: d.name,
             online: d.online
@@ -129,6 +137,7 @@ async function handleMultiDeviceToolCall(
       const settled = await Promise.allSettled(
         online.map(async (d) => {
           const hub = env.RELAY_HUB.getByName(d.deviceId);
+          const rules = getEffectiveDeviceRules(d);
           const [workspaces, skillsState] = await withTimeout(
             Promise.all([hub.listWorkspaces(), hub.getSkillsState()]),
             FANOUT_TIMEOUT_MS
@@ -138,6 +147,10 @@ async function handleMultiDeviceToolCall(
             device_name: d.name,
             platform: d.platform,
             online: d.online,
+            access_mode: rules.accessMode,
+            force_approval: rules.forceApproval,
+            tags: rules.tags,
+            routing_hint: rules.routingHint,
             workspaces,
             skills_enabled: skillsState.config.enabled,
             skills_count: skillsState.index.skills.length
@@ -270,10 +283,10 @@ async function handleMultiDeviceToolCall(
     }
   }
 
-  // Only fetch online workspaces when needed for workspace-based fallback
-  const needsWorkspaceFallback = !effectiveDeviceArg && typeof forwardArgs.workspace === "string" && forwardArgs.workspace.trim().length > 0;
+  const needsWorkspaceFallback =
+    !effectiveDeviceArg && typeof forwardArgs.workspace === "string" && forwardArgs.workspace.trim().length > 0;
   const workspacesByDevice = needsWorkspaceFallback
-    ? await fetchOnlineWorkspacesMap(env, devices)
+    ? await fetchOnlineWorkspacesMap(env, exposedDevices)
     : undefined;
 
   const resolution = resolveTargetDevice({
@@ -297,7 +310,9 @@ async function handleMultiDeviceToolCall(
 
   const targetDevice = resolution.device;
   const hub = env.RELAY_HUB.getByName(targetDevice.deviceId);
-  const rawResult = await handleToolCall(hub, name, forwardArgs);
+  const rawResult = await handleToolCall(hub, name, forwardArgs, {
+    forceApproval: resolution.rules.forceApproval
+  });
   return rewriteResultWithScopedIds(name, targetDevice.deviceId, rawResult);
 }
 
@@ -382,7 +397,7 @@ async function processMultiDeviceRpc(
     }
 
     case "resources/list": {
-      const devices = await registry.listDevices();
+      const devices = (await registry.listDevices()).filter(isDeviceExposedInAll);
       const perDeviceResources = devices.flatMap((d) => [
         {
           uri: `gemini-mcp://devices/${encodeURIComponent(d.deviceId)}/workspaces`,
@@ -403,7 +418,7 @@ async function processMultiDeviceRpc(
             {
               uri: "gemini-mcp://devices",
               name: "Connected Devices",
-              description: "All devices registered on this unified multi-device gateway",
+              description: "All devices enabled on this unified multi-device gateway",
               mimeType: "application/json"
             },
             ...perDeviceResources
@@ -414,9 +429,10 @@ async function processMultiDeviceRpc(
 
     case "resources/read": {
       const uri = typeof req.params?.uri === "string" ? req.params.uri : "";
+      const exposedDevices = (await registry.listDevices()).filter(isDeviceExposedInAll);
+
       if (uri === "gemini-mcp://devices") {
-        const devices = await registry.listDevices();
-        const workspacesMap = await fetchOnlineWorkspacesMap(env, devices);
+        const workspacesMap = await fetchOnlineWorkspacesMap(env, exposedDevices);
         return {
           response: jsonRpcOk(id, {
             contents: [
@@ -425,7 +441,7 @@ async function processMultiDeviceRpc(
                 mimeType: "application/json",
                 text: JSON.stringify(
                   {
-                    devices: devices.map((d) => ({
+                    devices: exposedDevices.map((d) => ({
                       ...d,
                       workspaces: (workspacesMap.get(d.deviceId) ?? []).filter((w) => w.enabled)
                     }))
@@ -443,9 +459,10 @@ async function processMultiDeviceRpc(
       if (devResMatch?.[1] && devResMatch[2]) {
         const deviceId = decodeURIComponent(devResMatch[1]);
         const kind = devResMatch[2];
-        const devices = await registry.listDevices();
-        if (!devices.some((d) => d.deviceId === deviceId)) {
-          return { response: jsonRpcError(id, -32602, `Unknown device in resource URI: ${deviceId}`) };
+        if (!exposedDevices.some((d) => d.deviceId === deviceId)) {
+          return {
+            response: jsonRpcError(id, -32602, `Device '${deviceId}' is unknown or disabled for /mcp/all`)
+          };
         }
         const hub = env.RELAY_HUB.getByName(deviceId);
         if (kind === "workspaces") {
@@ -533,7 +550,7 @@ async function processMultiDeviceRpc(
                 role: "user",
                 content: {
                   type: "text",
-                  text: "First call list_devices to inspect connected machines and their enabled workspaces. Always pass the 'device' parameter for file, git, and command operations, and confirm with the user before mutating files or running commands if the target device is ambiguous."
+                  text: "First call list_devices to inspect connected machines, their access policies, tags, routing hints, and enabled workspaces. Always pass the 'device' parameter for file, git, and command operations, strictly obey read_only and force_approval policies, and confirm with the user before mutating files or running commands if the target device is ambiguous."
                 }
               }
             ]
@@ -558,9 +575,10 @@ export async function handleAllDevicesMcpRequest(
   const presentedToken = extractGatewayToken(request, "X-Gateway-Token");
   const url = new URL(request.url);
   const origin = getPublicOrigin(request, url);
+  const normalizedPath = url.pathname.replace(/\/+$/, "") || "/mcp/all";
   const unauthHeaders: HeadersInit = {
     ...corsHeaders,
-    "WWW-Authenticate": buildWwwAuthenticateHeader(origin, ALL_DEVICES_ID)
+    "WWW-Authenticate": buildWwwAuthenticateHeader(origin, ALL_DEVICES_ID, normalizedPath)
   };
 
   if (!presentedToken) {

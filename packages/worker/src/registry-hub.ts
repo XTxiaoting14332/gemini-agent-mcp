@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import type { DeviceSummary, GlobalSettings } from "@gemini-mcp/shared";
+import type { DeviceAccessMode, DeviceRoutingRule, DeviceSummary, GlobalSettings } from "@gemini-mcp/shared";
 import { generateToken, hashPassword, maskToken, verifyPassword } from "./auth.js";
 import type { Env } from "./env.js";
 
@@ -22,7 +22,58 @@ interface DeviceRow extends Record<string, SqlStorageValue> {
   created_at: number;
 }
 
-function mapDeviceRow(row: DeviceRow): DeviceSummary {
+interface DeviceRuleRow extends Record<string, SqlStorageValue> {
+  device_id: string;
+  enabled_in_all: number;
+  access_mode: string;
+  force_approval: number;
+  tags: string;
+  routing_hint: string;
+  updated_at: number;
+}
+
+const DEFAULT_DEVICE_RULE: DeviceRoutingRule = {
+  enabledInAll: true,
+  accessMode: "full",
+  forceApproval: false,
+  tags: [],
+  routingHint: ""
+};
+
+function sanitizeAccessMode(raw: unknown): DeviceAccessMode {
+  if (raw === "read_only" || raw === "disabled") return raw;
+  return "full";
+}
+
+function parseTagsJson(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((t): t is string => typeof t === "string")
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .slice(0, 10);
+  } catch {
+    return [];
+  }
+}
+
+function mapRuleRow(row: DeviceRuleRow | undefined): DeviceRoutingRule {
+  if (!row) {
+    return { ...DEFAULT_DEVICE_RULE, tags: [] };
+  }
+  return {
+    enabledInAll: row.enabled_in_all !== 0,
+    accessMode: sanitizeAccessMode(row.access_mode),
+    forceApproval: row.force_approval === 1,
+    tags: parseTagsJson(row.tags),
+    routingHint: typeof row.routing_hint === "string" ? row.routing_hint : ""
+  };
+}
+
+function mapDeviceRow(row: DeviceRow, ruleRow?: DeviceRuleRow): DeviceSummary {
   return {
     deviceId: row.device_id,
     name: row.name,
@@ -34,11 +85,12 @@ function mapDeviceRow(row: DeviceRow): DeviceSummary {
     online: row.online === 1,
     connectedAt: row.connected_at,
     lastSeenAt: row.last_seen_at,
-    createdAt: row.created_at
+    createdAt: row.created_at,
+    rules: mapRuleRow(ruleRow)
   };
 }
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 export class RegistryHub extends DurableObject<Env> {
   private settingsCache = new Map<string, string>();
@@ -95,6 +147,16 @@ export class RegistryHub extends DurableObject<Env> {
         last_seen_at INTEGER,
         created_at INTEGER NOT NULL,
         client_version TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS device_rules (
+        device_id TEXT PRIMARY KEY,
+        enabled_in_all INTEGER NOT NULL DEFAULT 1,
+        access_mode TEXT NOT NULL DEFAULT 'full',
+        force_approval INTEGER NOT NULL DEFAULT 0,
+        tags TEXT NOT NULL DEFAULT '[]',
+        routing_hint TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
       );
     `);
 
@@ -204,20 +266,25 @@ export class RegistryHub extends DurableObject<Env> {
     return token;
   }
 
-  async rotateGlobalGatewayToken(): Promise<string> {
+  async rotateGlobalGatewayToken(): Promise<GlobalSettings> {
     const next = generateToken("gmcp_all_");
     this.setSetting("globalGatewayToken", next);
-    return next;
+    return this.getGlobalSettings(true);
   }
 
   async getGlobalSettings(includeSecret = false): Promise<GlobalSettings> {
-    const clientToken = await this.getClientToken();
+    const [clientToken, globalGatewayToken] = await Promise.all([
+      this.getClientToken(),
+      this.getGlobalGatewayToken()
+    ]);
     const updatedRaw = this.getSetting("passwordUpdatedAt");
     const deviceCount = (await this.listDevices()).length;
 
     return {
       clientTokenPreview: maskToken(clientToken),
       ...(includeSecret ? { clientTokenFull: clientToken } : {}),
+      globalGatewayTokenPreview: maskToken(globalGatewayToken),
+      ...(includeSecret ? { globalGatewayTokenFull: globalGatewayToken } : {}),
       passwordUpdatedAt: updatedRaw ? Number(updatedRaw) : null,
       deviceCount
     };
@@ -273,7 +340,10 @@ export class RegistryHub extends DurableObject<Env> {
     const row = this.ctx.storage.sql
       .exec<DeviceRow>("SELECT * FROM devices WHERE device_id = ?", input.deviceId)
       .one();
-    return mapDeviceRow(row);
+    const ruleRow = this.ctx.storage.sql
+      .exec<DeviceRuleRow>("SELECT * FROM device_rules WHERE device_id = ?", input.deviceId)
+      .toArray()[0];
+    return mapDeviceRow(row, ruleRow);
   }
 
   async markDeviceOffline(deviceId: string): Promise<void> {
@@ -294,8 +364,75 @@ export class RegistryHub extends DurableObject<Env> {
         "SELECT * FROM devices ORDER BY online DESC, last_seen_at DESC, created_at DESC"
       )
       .toArray();
-    this.devicesCache = rows.map(mapDeviceRow);
+    const ruleRows = this.ctx.storage.sql
+      .exec<DeviceRuleRow>("SELECT * FROM device_rules")
+      .toArray();
+    const ruleMap = new Map(ruleRows.map((r) => [r.device_id, r]));
+    this.devicesCache = rows.map((row) => mapDeviceRow(row, ruleMap.get(row.device_id)));
     return this.devicesCache;
+  }
+
+  async updateDeviceRules(
+    deviceId: string,
+    patch: Partial<DeviceRoutingRule>
+  ): Promise<DeviceSummary | null> {
+    const existing = this.ctx.storage.sql
+      .exec<DeviceRow>("SELECT * FROM devices WHERE device_id = ?", deviceId)
+      .toArray()[0];
+    if (!existing) {
+      return null;
+    }
+    const currentRow = this.ctx.storage.sql
+      .exec<DeviceRuleRow>("SELECT * FROM device_rules WHERE device_id = ?", deviceId)
+      .toArray()[0];
+    const current = mapRuleRow(currentRow);
+
+    const nextEnabledInAll =
+      typeof patch.enabledInAll === "boolean" ? patch.enabledInAll : current.enabledInAll;
+    const nextAccessMode =
+      patch.accessMode !== undefined ? sanitizeAccessMode(patch.accessMode) : current.accessMode;
+    const nextForceApproval =
+      typeof patch.forceApproval === "boolean" ? patch.forceApproval : current.forceApproval;
+    const nextTags = Array.isArray(patch.tags)
+      ? Array.from(
+          new Set(
+            patch.tags
+              .filter((t): t is string => typeof t === "string")
+              .map((t) => t.trim())
+              .filter(Boolean)
+          )
+        ).slice(0, 10)
+      : current.tags;
+    const nextRoutingHint =
+      typeof patch.routingHint === "string"
+        ? patch.routingHint.trim().slice(0, 300)
+        : current.routingHint;
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO device_rules (
+        device_id, enabled_in_all, access_mode, force_approval, tags, routing_hint, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(device_id) DO UPDATE SET
+        enabled_in_all = excluded.enabled_in_all,
+        access_mode = excluded.access_mode,
+        force_approval = excluded.force_approval,
+        tags = excluded.tags,
+        routing_hint = excluded.routing_hint,
+        updated_at = excluded.updated_at`,
+      deviceId,
+      nextEnabledInAll ? 1 : 0,
+      nextAccessMode,
+      nextForceApproval ? 1 : 0,
+      JSON.stringify(nextTags),
+      nextRoutingHint,
+      Date.now()
+    );
+
+    this.devicesCache = null;
+    const updatedRuleRow = this.ctx.storage.sql
+      .exec<DeviceRuleRow>("SELECT * FROM device_rules WHERE device_id = ?", deviceId)
+      .toArray()[0];
+    return mapDeviceRow(existing, updatedRuleRow);
   }
 
   async deleteDevice(deviceId: string): Promise<boolean> {
@@ -306,6 +443,7 @@ export class RegistryHub extends DurableObject<Env> {
       return false;
     }
     this.ctx.storage.sql.exec("DELETE FROM devices WHERE device_id = ?", deviceId);
+    this.ctx.storage.sql.exec("DELETE FROM device_rules WHERE device_id = ?", deviceId);
     this.devicesCache = null;
     return true;
   }

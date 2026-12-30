@@ -375,11 +375,17 @@ function resolveCommandWorkspaceAndCwd(
   );
 }
 
+export interface HandleToolCallOptions {
+  forceApproval?: boolean;
+}
+
 export async function handleToolCall(
   hub: DurableObjectStub<RelayHub>,
   name: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  options?: HandleToolCallOptions
 ): Promise<McpToolCallResult> {
+  const forceApproval = options?.forceApproval === true;
   if (name === "list_workspaces") {
     const [workspaces, skillsState] = await Promise.all([hub.listWorkspaces(), hub.getSkillsState()]);
     return mcpTextResult({
@@ -513,7 +519,7 @@ export async function handleToolCall(
 
     const assessment = assessCommandRisk(command, args.risk_level, args.risk_reason);
 
-    if (settings.executionMode === "bypass") {
+    if (settings.executionMode === "bypass" && !forceApproval) {
       const record = await hub.runAndRecordCommand({
         workspaceId: resolved.workspace?.id ?? null,
         workspaceName: resolved.workspace?.name ?? null,
@@ -539,8 +545,8 @@ export async function handleToolCall(
       );
     }
 
-    // Auto mode: safe executes immediately; moderate/high requires user approval
-    if (assessment.effectiveRisk === "safe") {
+    // Auto mode: safe executes immediately (unless forceApproval is active); moderate/high requires user approval
+    if (assessment.effectiveRisk === "safe" && !forceApproval) {
       const record = await hub.runAndRecordCommand({
         workspaceId: resolved.workspace?.id ?? null,
         workspaceName: resolved.workspace?.name ?? null,
@@ -687,7 +693,7 @@ export async function handleToolCall(
     }
 
     const assessment = assessCommandRisk(command, args.risk_level, args.risk_reason);
-    if (settings.executionMode === "bypass" || assessment.effectiveRisk === "safe") {
+    if (!forceApproval && (settings.executionMode === "bypass" || assessment.effectiveRisk === "safe")) {
       const result = await hub.executeRemoteTool("start_background_command", {
         command,
         cwd: resolved.cwd
