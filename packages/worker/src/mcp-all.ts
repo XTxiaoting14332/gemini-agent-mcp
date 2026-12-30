@@ -1,4 +1,4 @@
-import type { DeviceSummary, UpstreamMcpState, Workspace } from "@gemini-mcp/shared";
+import type { DeviceSummary, TodoItemStatus, UpstreamMcpState, Workspace } from "@gemini-mcp/shared";
 import { constantTimeEquals } from "./auth.js";
 import type { Env } from "./env.js";
 import {
@@ -15,10 +15,12 @@ import {
 import {
   AGGREGATABLE_READ_TOOLS,
   ALL_DEVICES_ID,
+  MUTATING_TOOLS,
   SCOPED_ID_TOOLS,
   buildMultiDeviceInstructions,
   buildMultiDeviceTools,
   decodeScopedId,
+  decodeUpstreamToolName,
   getEffectiveDeviceRules,
   isDeviceExposedInAll,
   resolveTargetDevice,
@@ -70,6 +72,29 @@ async function fetchOnlineWorkspacesMap(
   return map;
 }
 
+async function fetchOnlineUpstreamMap(
+  env: Env,
+  devices: DeviceSummary[]
+): Promise<Map<string, UpstreamMcpState>> {
+  const map = new Map<string, UpstreamMcpState>();
+  const online = devices.filter(
+    (d) => d.online && isDeviceExposedInAll(d) && getEffectiveDeviceRules(d).accessMode !== "read_only"
+  );
+  const settled = await Promise.allSettled(
+    online.map(async (d) => {
+      const hub = env.RELAY_HUB.getByName(d.deviceId);
+      const raw = await withTimeout(hub.getUpstreamMcpStateJson(), FANOUT_TIMEOUT_MS);
+      return { deviceId: d.deviceId, state: JSON.parse(raw) as UpstreamMcpState };
+    })
+  );
+  for (const item of settled) {
+    if (item.status === "fulfilled") {
+      map.set(item.value.deviceId, item.value.state);
+    }
+  }
+  return map;
+}
+
 async function handleMultiDeviceToolCall(
   env: Env,
   registry: DurableObjectStub<RegistryHub>,
@@ -115,6 +140,94 @@ async function handleMultiDeviceToolCall(
   }
 
   const rawDeviceArg = typeof args.device === "string" ? args.device.trim() : "";
+
+  // Global cross-device manage_todo_list when 'device' is omitted
+  if (name === "manage_todo_list" && !rawDeviceArg) {
+    const action = typeof args.action === "string" ? args.action.trim() : "";
+    if (action !== "set" && action !== "update" && action !== "get" && action !== "clear") {
+      return mcpTextResult(
+        { error: "Parameter 'action' must be one of: set, update, get, clear" },
+        true
+      );
+    }
+    const items = Array.isArray(args.items)
+      ? (args.items as Array<{
+          id?: string;
+          title?: string;
+          status?: TodoItemStatus;
+          note?: string;
+        }>)
+      : undefined;
+    const todoList = await registry.manageGlobalTodoList({
+      action,
+      ...(typeof args.title === "string" ? { title: args.title } : {}),
+      ...(items ? { items } : {})
+    });
+    const completedCount = todoList.items.filter((i) => i.status === "completed").length;
+    const allCompleted =
+      (action === "set" || action === "update") &&
+      todoList.items.length > 0 &&
+      completedCount === todoList.items.length;
+    return mcpTextResult({
+      scope: "global",
+      todo_list: todoList,
+      completed_count: completedCount,
+      total_count: todoList.items.length,
+      ...(allCompleted
+        ? {
+            instruction_to_assistant:
+              "All todo items are completed. Call manage_todo_list with action='clear' before sending your final reply to clear the finished checklist."
+          }
+        : {})
+    });
+  }
+
+  // Handle device-namespaced upstream MCP tools: dev__<deviceId>__<upstreamToolName>
+  const upstreamMatch = decodeUpstreamToolName(name, devices);
+  if (upstreamMatch) {
+    const resolution = resolveTargetDevice({
+      devices,
+      deviceArg: upstreamMatch.deviceId,
+      toolName: name,
+      isUpstreamTool: true
+    });
+    if (!resolution.ok) {
+      return mcpTextResult(
+        {
+          code: resolution.code,
+          error: resolution.error,
+          ...(resolution.candidates ? { devices: resolution.candidates } : {})
+        },
+        true
+      );
+    }
+
+    const forwardArgs: Record<string, unknown> = { ...args };
+    delete forwardArgs.device;
+    if (typeof forwardArgs.approval_id === "string" && forwardArgs.approval_id.trim()) {
+      const decoded = decodeScopedId(forwardArgs.approval_id);
+      if (decoded) {
+        if (decoded.deviceId !== resolution.device.deviceId) {
+          return mcpTextResult(
+            {
+              error: `Device mismatch: tool belongs to '${resolution.device.deviceId}', but approval_id belongs to '${decoded.deviceId}'.`
+            },
+            true
+          );
+        }
+        forwardArgs.approval_id = decoded.rawId;
+      }
+    }
+
+    const hub = env.RELAY_HUB.getByName(resolution.device.deviceId);
+    const rawResult = await handleToolCall(hub, upstreamMatch.upstreamToolName, forwardArgs, {
+      forceApproval: resolution.rules.forceApproval,
+      skipTodoGate: true
+    });
+    return rewriteResultWithScopedIds(name, resolution.device.deviceId, rawResult, {
+      rawToolName: upstreamMatch.upstreamToolName
+    });
+  }
 
   // Aggregate read-only tools across all online exposed devices when 'device' is omitted
   if (!rawDeviceArg && AGGREGATABLE_READ_TOOLS.has(name)) {
@@ -308,10 +421,33 @@ async function handleMultiDeviceToolCall(
     );
   }
 
+  // Unified global todo gate across all devices in /mcp/all
+  let skipDeviceTodoGate = false;
+  if (MUTATING_TOOLS.has(name) && forwardArgs.user_approved !== true) {
+    if (typeof registry.checkAndRecordGlobalTodoGate === "function") {
+      const gate = await registry.checkAndRecordGlobalTodoGate();
+      if (!gate.allowed) {
+        return mcpTextResult(
+          {
+            status: "TODO_LIST_REQUIRED",
+            device_id: resolution.device.deviceId,
+            error: "Long/multi-step task detected without an active todo list.",
+            recent_untracked_mutations: gate.recentMutations,
+            instruction_to_assistant:
+              "STOP. Before continuing this multi-step task, call manage_todo_list with action='set' (omit 'device' for the unified cross-device checklist), a concise title, and your ordered checklist items (marking the current step 'in_progress'). Then retry this tool call. Update items as you complete them and call action='clear' when finished."
+          },
+          true
+        );
+      }
+      skipDeviceTodoGate = true;
+    }
+  }
+
   const targetDevice = resolution.device;
   const hub = env.RELAY_HUB.getByName(targetDevice.deviceId);
   const rawResult = await handleToolCall(hub, name, forwardArgs, {
-    forceApproval: resolution.rules.forceApproval
+    forceApproval: resolution.rules.forceApproval,
+    skipTodoGate: skipDeviceTodoGate
   });
   return rewriteResultWithScopedIds(name, targetDevice.deviceId, rawResult);
 }
@@ -366,10 +502,13 @@ async function processMultiDeviceRpc(
 
     case "tools/list": {
       const devices = await registry.listDevices();
-      const workspacesMap = await fetchOnlineWorkspacesMap(env, devices);
+      const [workspacesMap, upstreamMap] = await Promise.all([
+        fetchOnlineWorkspacesMap(env, devices),
+        fetchOnlineUpstreamMap(env, devices)
+      ]);
       return {
         response: jsonRpcOk(id, {
-          tools: buildMultiDeviceTools(devices, workspacesMap)
+          tools: buildMultiDeviceTools(devices, workspacesMap, upstreamMap)
         })
       };
     }
