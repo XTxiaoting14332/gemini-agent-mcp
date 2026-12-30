@@ -144,6 +144,29 @@ export async function verifyOAuthAccessToken(
   return constantTimeEquals(payload.gwDigest, expectedDigest);
 }
 
+export async function verifyAllDevicesOAuthAccessToken(
+  token: string,
+  env: Env,
+  currentAdminPwVersion: number
+): Promise<boolean> {
+  if (!token.startsWith("gmcp_oauth_")) {
+    return false;
+  }
+  const raw = token.slice("gmcp_oauth_".length);
+  const payload = await verifyPayload<OAuthTokenPayload>(raw, env);
+  if (!payload || payload.kind !== "access") {
+    return false;
+  }
+  if (payload.exp <= Math.floor(Date.now() / 1000)) {
+    return false;
+  }
+  return (
+    payload.scopeMode === "all" &&
+    typeof payload.pwVersion === "number" &&
+    payload.pwVersion === currentAdminPwVersion
+  );
+}
+
 export function getPublicOrigin(request: Request, url: URL): string {
   const fwdProto = request.headers.get("X-Forwarded-Proto")?.split(",")[0]?.trim();
   const fwdHost = request.headers.get("X-Forwarded-Host")?.split(",")[0]?.trim();
@@ -170,6 +193,18 @@ function escapeHtml(text: string): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+export function isAllDevicesResource(resource: string | null): boolean {
+  if (!resource) return false;
+  try {
+    const parsed = new URL(resource);
+    const p = parsed.pathname.replace(/\/+$/, "");
+    return p === "/mcp/all" || p === "/all";
+  } catch {
+    const p = resource.trim().replace(/\/+$/, "");
+    return p === "/mcp/all" || p === "/all";
+  }
 }
 
 function extractDeviceIdFromResource(resource: string | null): string | null {
@@ -233,6 +268,7 @@ function renderConsentPage(params: {
   selectedDeviceId: string;
   hasAdminSession: boolean;
   allowAllChecked: boolean;
+  allDevicesOnly?: boolean;
   isZh: boolean;
   error?: string;
 }): string {
@@ -429,23 +465,36 @@ function renderConsentPage(params: {
       <input type="hidden" name="code_challenge_method" value="${escapeHtml(params.codeChallengeMethod)}" />
       <input type="hidden" name="resource" value="${escapeHtml(params.resource)}" />
 
-      <label for="device_id">${zh ? "授权目标设备" : "Target Device"}</label>
-      <select id="device_id" name="device_id">${deviceOptions}</select>
+      ${
+        params.allDevicesOnly
+          ? `<input type="hidden" name="device_id" value="all" />
+             <input type="hidden" name="scope_mode" value="all" />
+             <div class="meta">${
+               zh
+                 ? `<strong>统一多设备入口 (/mcp/all)</strong>：此授权将允许访问当前网关下的所有设备（当前已注册 ${params.devices.length} 台），仅支持管理员密码或 WebUI 管理员会话验证。`
+                 : `<strong>Unified Multi-Device Endpoint (/mcp/all)</strong>: Grants access to all devices on this gateway (${params.devices.length} registered). Requires Admin Password or active WebUI admin session.`
+             }</div>`
+          : `<label for="device_id">${zh ? "授权目标设备" : "Target Device"}</label>
+             <select id="device_id" name="device_id">${deviceOptions}</select>
 
-      <label class="scope-check">
-        <input type="checkbox" name="scope_mode" value="all" ${params.allowAllChecked ? "checked" : ""} />
-        <span>${
-          zh
-            ? "允许此授权访问当前网关下的所有设备（避免 Gemini 等客户端按域名覆盖多设备 OAuth Token；仅在使用管理员密码或 WebUI 管理员会话时生效）"
-            : "Authorize all devices on this gateway (prevents host-level OAuth token overwrite across multiple devices; applies with admin password or WebUI admin session)"
-        }</span>
-      </label>
+             <label class="scope-check">
+               <input type="checkbox" name="scope_mode" value="all" ${params.allowAllChecked ? "checked" : ""} />
+               <span>${
+                 zh
+                   ? "允许此授权访问当前网关下的所有设备（避免 Gemini 等客户端按域名覆盖多设备 OAuth Token；仅在使用管理员密码或 WebUI 管理员会话时生效）"
+                   : "Authorize all devices on this gateway (prevents host-level OAuth token overwrite across multiple devices; applies with admin password or WebUI admin session)"
+               }</span>
+             </label>`
+      }
 
       ${
         params.hasAdminSession
           ? `<div class="meta">${zh ? "已通过当前 WebUI 管理员会话自动验证。" : "Authenticated via active WebUI admin session."}</div>`
-          : `<label for="password">${zh ? "设备密码或管理员密码" : "Device Password or Admin Password"}</label>
-             <input id="password" name="password" type="password" required autofocus placeholder="${zh ? "输入设备 gatewayToken 或管理员密码" : "Enter gatewayToken or admin password"}" />`
+          : params.allDevicesOnly
+            ? `<label for="password">${zh ? "管理员密码" : "Admin Password"}</label>
+               <input id="password" name="password" type="password" required autofocus placeholder="${zh ? "输入管理员密码" : "Enter admin password"}" />`
+            : `<label for="password">${zh ? "设备密码或管理员密码" : "Device Password or Admin Password"}</label>
+               <input id="password" name="password" type="password" required autofocus placeholder="${zh ? "输入设备 gatewayToken 或管理员密码" : "Enter gatewayToken or admin password"}" />`
       }
 
       <div class="actions">
@@ -476,10 +525,13 @@ export async function handleOAuthAndMetadata(
   ) {
     const suffix = path.slice("/.well-known/oauth-protected-resource".length);
     const resource = suffix && suffix !== "/" ? `${origin}${suffix}` : `${origin}/mcp`;
-    const mcpDeviceMatch = suffix.match(/^\/mcp\/([a-zA-Z0-9_-]{3,64})\/?$/);
-    const authorizationServer = mcpDeviceMatch?.[1]
-      ? `${origin}/oauth/d/${encodeURIComponent(mcpDeviceMatch[1])}`
-      : origin;
+    const isAllSuffix = /^\/(?:mcp\/)?all\/?$/.test(suffix);
+    const mcpDeviceMatch = isAllSuffix ? null : suffix.match(/^\/mcp\/([a-zA-Z0-9_-]{3,64})\/?$/);
+    const authorizationServer = isAllSuffix
+      ? `${origin}/oauth/d/all`
+      : mcpDeviceMatch?.[1]
+        ? `${origin}/oauth/d/${encodeURIComponent(mcpDeviceMatch[1])}`
+        : origin;
     return Response.json(
       {
         resource,
@@ -600,9 +652,12 @@ export async function handleOAuthAndMetadata(
         return new Response("Invalid or unsupported redirect_uri", { status: 400 });
       }
 
-      const fromResource = extractDeviceIdFromResource(resource);
+      const isAllMode = pathDeviceId === "all" || isAllDevicesResource(resource);
+      const fromResource = isAllMode ? null : extractDeviceIdFromResource(resource);
       const fromClient = devices.find((d) => d.deviceId === clientId)?.deviceId ?? null;
-      const selectedDeviceId = pathDeviceId ?? fromResource ?? fromClient ?? devices[0]?.deviceId ?? "primary";
+      const selectedDeviceId = isAllMode
+        ? "all"
+        : (pathDeviceId ?? fromResource ?? fromClient ?? devices[0]?.deviceId ?? "primary");
 
       const html = renderConsentPage({
         formAction,
@@ -615,7 +670,8 @@ export async function handleOAuthAndMetadata(
         devices,
         selectedDeviceId,
         hasAdminSession,
-        allowAllChecked: devices.length > 1,
+        allowAllChecked: isAllMode || devices.length > 1,
+        allDevicesOnly: isAllMode,
         isZh
       });
       return new Response(html, {
@@ -648,8 +704,9 @@ export async function handleOAuthAndMetadata(
         return Response.redirect(redirectTarget.toString(), 302);
       }
 
-      const hub = env.RELAY_HUB.getByName(deviceId);
-      const secrets = await hub.getAuthSecrets();
+      const isAllMode = pathDeviceId === "all" || deviceId === "all" || isAllDevicesResource(resource);
+      const effectiveDeviceId = isAllMode ? "all" : deviceId;
+      const secrets = isAllMode ? null : await env.RELAY_HUB.getByName(effectiveDeviceId).getAuthSecrets();
 
       let authorized = hasAdminSession;
       let usedAdminAuth = hasAdminSession;
@@ -658,7 +715,7 @@ export async function handleOAuthAndMetadata(
         if (adminCheck.ok) {
           authorized = true;
           usedAdminAuth = true;
-        } else {
+        } else if (!isAllMode && secrets) {
           authorized = await constantTimeEquals(password, secrets.gatewayToken);
         }
       }
@@ -673,13 +730,14 @@ export async function handleOAuthAndMetadata(
           codeChallengeMethod,
           resource,
           devices,
-          selectedDeviceId: deviceId,
+          selectedDeviceId: effectiveDeviceId,
           hasAdminSession: false,
-          allowAllChecked: wantsAllDevices,
+          allowAllChecked: isAllMode || wantsAllDevices,
+          allDevicesOnly: isAllMode,
           isZh,
-          error: isZh
-            ? "设备密码或管理员密码错误。"
-            : "Invalid device password or admin password."
+          error: isAllMode
+            ? (isZh ? "管理员密码错误。" : "Invalid admin password.")
+            : (isZh ? "设备密码或管理员密码错误。" : "Invalid device password or admin password.")
         });
         return new Response(html, {
           status: 401,
@@ -687,11 +745,11 @@ export async function handleOAuthAndMetadata(
         });
       }
 
-      const scopeMode: "single" | "all" = usedAdminAuth && wantsAllDevices ? "all" : "single";
-      const gwDigest = await digestPrefix(secrets.gatewayToken);
+      const scopeMode: "single" | "all" = isAllMode || (usedAdminAuth && wantsAllDevices) ? "all" : "single";
+      const gwDigest = secrets ? await digestPrefix(secrets.gatewayToken) : "";
       const codePayload: OAuthCodePayload = {
         kind: "code",
-        deviceId,
+        deviceId: effectiveDeviceId,
         scopeMode,
         ...(scopeMode === "all" ? { pwVersion } : {}),
         clientId,
@@ -777,11 +835,14 @@ export async function handleOAuthAndMetadata(
         }
       }
 
-      const hub = env.RELAY_HUB.getByName(payload.deviceId);
-      const secrets = await hub.getAuthSecrets();
+      const scopeMode: "single" | "all" = payload.scopeMode === "all" ? "all" : "single";
+      const secrets =
+        scopeMode === "all" && payload.deviceId === "all"
+          ? null
+          : await env.RELAY_HUB.getByName(payload.deviceId).getAuthSecrets();
       if (clientSecret && !clientId.startsWith("dcr_")) {
-        let okSecret = await constantTimeEquals(clientSecret, secrets.gatewayToken);
-        if (!okSecret && payload.scopeMode === "all") {
+        let okSecret = secrets ? await constantTimeEquals(clientSecret, secrets.gatewayToken) : false;
+        if (!okSecret && scopeMode === "all") {
           const adminCheck = await registry.verifyAdminPassword(clientSecret);
           okSecret = adminCheck.ok;
         }
@@ -793,8 +854,7 @@ export async function handleOAuthAndMetadata(
         }
       }
 
-      const scopeMode: "single" | "all" = payload.scopeMode === "all" ? "all" : "single";
-      const gwDigest = await digestPrefix(secrets.gatewayToken);
+      const gwDigest = secrets ? await digestPrefix(secrets.gatewayToken) : "";
       const now = Math.floor(Date.now() / 1000);
       const accessToken = `gmcp_oauth_${await signPayload(
         {
@@ -842,10 +902,12 @@ export async function handleOAuthAndMetadata(
       if (!payload || payload.kind !== "refresh" || payload.exp <= Math.floor(Date.now() / 1000)) {
         return Response.json({ error: "invalid_grant" }, { status: 400, headers: corsHeaders });
       }
-      const hub = env.RELAY_HUB.getByName(payload.deviceId);
-      const secrets = await hub.getAuthSecrets();
-      const currentDigest = await digestPrefix(secrets.gatewayToken);
       const scopeMode: "single" | "all" = payload.scopeMode === "all" ? "all" : "single";
+      const secrets =
+        scopeMode === "all" && payload.deviceId === "all"
+          ? null
+          : await env.RELAY_HUB.getByName(payload.deviceId).getAuthSecrets();
+      const currentDigest = secrets ? await digestPrefix(secrets.gatewayToken) : "";
       if (scopeMode === "all") {
         const currentPwVer = await registry.getPasswordVersion();
         if (typeof payload.pwVersion !== "number" || payload.pwVersion !== currentPwVer) {

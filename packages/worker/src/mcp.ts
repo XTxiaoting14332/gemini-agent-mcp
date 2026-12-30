@@ -11,14 +11,14 @@ import type { Env } from "./env.js";
 import { buildWwwAuthenticateHeader, getPublicOrigin, verifyOAuthAccessToken } from "./oauth.js";
 import type { RelayHub } from "./relay-hub.js";
 
-interface JsonRpcRequest {
+export interface JsonRpcRequest {
   jsonrpc?: string;
   id?: string | number | null;
   method?: string;
   params?: Record<string, unknown>;
 }
 
-interface JsonRpcResponse {
+export interface JsonRpcResponse {
   jsonrpc: "2.0";
   id: string | number | null;
   result?: unknown;
@@ -29,13 +29,13 @@ interface JsonRpcResponse {
   };
 }
 
-const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]);
+export const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]);
 
-function jsonRpcOk(id: string | number | null, result: unknown): JsonRpcResponse {
+export function jsonRpcOk(id: string | number | null, result: unknown): JsonRpcResponse {
   return { jsonrpc: "2.0", id, result };
 }
 
-function jsonRpcError(
+export function jsonRpcError(
   id: string | number | null,
   code: number,
   message: string,
@@ -54,7 +54,7 @@ type McpContentBlock =
   | { type: "audio"; data: string; mimeType: string }
   | { type: "resource"; resource: { uri: string; mimeType: string; blob: string } };
 
-interface McpToolCallResult {
+export interface McpToolCallResult {
   content: McpContentBlock[];
   isError?: boolean;
 }
@@ -65,7 +65,7 @@ function toFileUri(filePath: string): string {
   return encodeURI(`file://${prefixed}`);
 }
 
-function mcpTextResult(payload: unknown, isError = false): McpToolCallResult {
+export function mcpTextResult(payload: unknown, isError = false): McpToolCallResult {
   const text = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
   return {
     content: [{ type: "text", text }],
@@ -73,7 +73,7 @@ function mcpTextResult(payload: unknown, isError = false): McpToolCallResult {
   };
 }
 
-function mcpToolResult(payload: unknown): McpToolCallResult {
+export function mcpToolResult(payload: unknown): McpToolCallResult {
   if (payload && typeof payload === "object") {
     const rec = payload as Record<string, unknown>;
     if (
@@ -224,7 +224,7 @@ function formatUpstreamToolResult(payload: unknown): McpToolCallResult {
   return mcpToolResult(payload);
 }
 
-function extractGatewayToken(request: Request, headerName: string): string | null {
+export function extractGatewayToken(request: Request, headerName: string): string | null {
   const auth = request.headers.get("Authorization");
   if (auth) {
     const match = auth.match(/^Bearer\s+(.+)$/i);
@@ -375,7 +375,7 @@ function resolveCommandWorkspaceAndCwd(
   );
 }
 
-async function handleToolCall(
+export async function handleToolCall(
   hub: DurableObjectStub<RelayHub>,
   name: string,
   args: Record<string, unknown>
