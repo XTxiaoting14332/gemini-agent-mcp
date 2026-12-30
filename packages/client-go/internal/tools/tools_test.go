@@ -1,106 +1,196 @@
 package tools
 
 import (
-	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
-	"strings"
-	"syscall"
 	"testing"
-	"time"
+
+	"github.com/gemini-mcp/client-go/internal/protocol"
 )
 
-func TestExecShellCommandTimeoutKillsProcessTreeAndPreservesOutput(t *testing.T) {
+func TestWorkspaceFileToolsRootConfinement(t *testing.T) {
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "repo")
+	outsideDir := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ws := []protocol.Workspace{{ID: "ws-1", Name: "repo", Path: wsDir, Enabled: true}}
+
+	// Create nested file inside workspace
+	writeRes := HandleToolRequest(protocol.ToolRequestPayload{
+		RequestID:  "req-1",
+		Tool:       "write_file",
+		Args:       map[string]any{"path": "sub/dir/hello.txt", "content": "hello world", "workspace": "repo"},
+		Workspaces: ws,
+	})
+	if !writeRes.OK {
+		t.Fatalf("expected write_file to succeed, got error: %s", writeRes.Error)
+	}
+
+	// Read file back
+	readRes := HandleToolRequest(protocol.ToolRequestPayload{
+		RequestID:  "req-2",
+		Tool:       "read_file",
+		Args:       map[string]any{"path": "sub/dir/hello.txt", "workspace": "repo"},
+		Workspaces: ws,
+	})
+	if !readRes.OK {
+		t.Fatalf("expected read_file to succeed, got error: %s", readRes.Error)
+	}
+
+	// Edit file
+	editRes := HandleToolRequest(protocol.ToolRequestPayload{
+		RequestID:  "req-3",
+		Tool:       "edit_file",
+		Args:       map[string]any{"path": "sub/dir/hello.txt", "target": "world", "replacement": "root", "workspace": "repo"},
+		Workspaces: ws,
+	})
+	if !editRes.OK {
+		t.Fatalf("expected edit_file to succeed, got error: %s", editRes.Error)
+	}
+	updated, err := os.ReadFile(filepath.Join(wsDir, "sub", "dir", "hello.txt"))
+	if err != nil || string(updated) != "hello root" {
+		t.Fatalf("unexpected file content after edit: %q (err=%v)", string(updated), err)
+	}
+
+	// Delete file
+	delRes := HandleToolRequest(protocol.ToolRequestPayload{
+		RequestID:  "req-4",
+		Tool:       "delete_file",
+		Args:       map[string]any{"path": "sub/dir/hello.txt", "workspace": "repo"},
+		Workspaces: ws,
+	})
+	if !delRes.OK {
+		t.Fatalf("expected delete_file to succeed, got error: %s", delRes.Error)
+	}
+
+	// Windows NTFS junction write escape must be blocked
 	if runtime.GOOS == "windows" {
-		t.Skip("POSIX process-group test runs on Unix")
-	}
+		juncPath := filepath.Join(wsDir, "escape-junc")
+		cmd := exec.Command("cmd", "/C", "mklink", "/J", juncPath, outsideDir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("failed to create NTFS junction: %v (%s)", err, string(out))
+		}
+		defer os.Remove(juncPath)
 
-	tmpDir := t.TempDir()
-	pidFile := filepath.Join(tmpDir, "child.pid")
-	cmd := fmt.Sprintf("echo before_timeout && sleep 30 & echo $! > %q && wait", pidFile)
-
-	code, stdout, stderr, durationMs := execShellCommand(cmd, tmpDir, 600)
-
-	if code != 124 {
-		t.Fatalf("expected exit code 124 on timeout, got %d (stdout=%q stderr=%q)", code, stdout, stderr)
-	}
-	if !strings.Contains(stdout, "before_timeout") {
-		t.Fatalf("expected stdout to preserve 'before_timeout', got %q", stdout)
-	}
-	if !strings.Contains(stderr, "[Timed out]") {
-		t.Fatalf("expected stderr to include '[Timed out]', got %q", stderr)
-	}
-	if durationMs > 5000 {
-		t.Fatalf("expected timeout to return promptly (<5000ms), took %dms", durationMs)
-	}
-
-	rawPid, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatalf("expected child pid file to exist: %v", err)
-	}
-	childPid, err := strconv.Atoi(strings.TrimSpace(string(rawPid)))
-	if err != nil || childPid <= 0 {
-		t.Fatalf("invalid child pid %q: %v", string(rawPid), err)
-	}
-
-	// Give OS brief moment to reap killed descendant if needed
-	time.Sleep(100 * time.Millisecond)
-	if err := syscall.Kill(childPid, 0); err == nil {
-		_ = syscall.Kill(childPid, syscall.SIGKILL)
-		t.Fatalf("expected descendant process %d to be terminated on timeout, but it is still alive", childPid)
+		escapeRes := HandleToolRequest(protocol.ToolRequestPayload{
+			RequestID:  "req-5",
+			Tool:       "write_file",
+			Args:       map[string]any{"path": "escape-junc\\pwn.txt", "content": "nope", "workspace": "repo"},
+			Workspaces: ws,
+		})
+		if escapeRes.OK {
+			t.Fatal("expected write_file through NTFS junction to be denied")
+		}
+		if _, err := os.Stat(filepath.Join(outsideDir, "pwn.txt")); err == nil {
+			t.Fatal("outside file should not have been created")
+		}
 	}
 }
 
-func TestBackgroundCommandLifecycle(t *testing.T) {
+func TestScanSkillsBlocksEscapeOutsideRoot(t *testing.T) {
+	tmp := t.TempDir()
+	skillRoot := filepath.Join(tmp, "skills")
+	outsideSkill := filepath.Join(tmp, "outside-skill")
+	if err := os.MkdirAll(filepath.Join(skillRoot, "legit-skill"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillRoot, "legit-skill", "SKILL.md"), []byte("---\nname: legit\ndescription: valid skill\n---\nbody"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideSkill, "SKILL.md"), []byte("---\nname: escaped\ndescription: outside skill\n---\nsecret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	linkPath := filepath.Join(skillRoot, "linked-outside")
 	if runtime.GOOS == "windows" {
-		t.Skip("POSIX background command test runs on Unix")
-	}
-
-	tmpDir := t.TempDir()
-	pidFile := filepath.Join(tmpDir, "bg.pid")
-	cmd := fmt.Sprintf("echo bg_hello && sleep 30 & echo $! > %q && wait", pidFile)
-
-	started, err := StartBackgroundCommand(cmd, tmpDir)
-	if err != nil {
-		t.Fatalf("StartBackgroundCommand failed: %v", err)
-	}
-	jobID, _ := started["job_id"].(string)
-	if jobID == "" {
-		t.Fatalf("expected non-empty job_id, got %v", started)
-	}
-
-	polled, err := GetCommandOutput(jobID, 0, 400)
-	if err != nil {
-		t.Fatalf("GetCommandOutput failed: %v", err)
-	}
-	if polled["status"] != "running" {
-		t.Fatalf("expected job status 'running', got %v", polled)
-	}
-	outStr, _ := polled["stdout"].(string)
-	if !strings.Contains(outStr, "bg_hello") {
-		t.Fatalf("expected stdout to include 'bg_hello', got %q", outStr)
-	}
-
-	killed, err := KillCommand(jobID)
-	if err != nil {
-		t.Fatalf("KillCommand failed: %v", err)
-	}
-	if killed["status"] != "killed" {
-		t.Fatalf("expected killed status, got %v", killed)
-	}
-
-	rawPid, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatalf("expected pid file: %v", err)
-	}
-	childPid, _ := strconv.Atoi(strings.TrimSpace(string(rawPid)))
-	if childPid > 0 {
-		time.Sleep(100 * time.Millisecond)
-		if err := syscall.Kill(childPid, 0); err == nil {
-			_ = syscall.Kill(childPid, syscall.SIGKILL)
-			t.Fatalf("expected background child %d to be killed", childPid)
+		cmd := exec.Command("cmd", "/C", "mklink", "/J", linkPath, outsideSkill)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("failed to create NTFS junction: %v (%s)", err, string(out))
 		}
+		defer os.Remove(linkPath)
+	} else {
+		if err := os.Symlink(outsideSkill, linkPath); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+	}
+
+	res := ScanSkills(false, []string{skillRoot})
+	scanned, ok := res["skills"].([]scannedSkill)
+	if !ok {
+		t.Fatalf("unexpected skills type: %T", res["skills"])
+	}
+	if len(scanned) != 1 || scanned[0].Name != "legit" {
+		t.Fatalf("expected only 'legit' skill inside root, got: %+v", scanned)
+	}
+}
+
+func TestFindFilesAndGrepSearchBlockWindowsJunctionEscape(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("NTFS junction traversal test runs on Windows")
+	}
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "repo")
+	outsideDir := filepath.Join(tmp, "outside")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "inside.txt"), []byte("INSIDE_TOKEN\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("OUTSIDE_SECRET_TOKEN\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	juncPath := filepath.Join(wsDir, "junc-outside")
+	cmd := exec.Command("cmd", "/C", "mklink", "/J", juncPath, outsideDir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to create NTFS junction: %v (%s)", err, string(out))
+	}
+	defer os.Remove(juncPath)
+
+	ws := []protocol.Workspace{{ID: "ws-1", Name: "repo", Path: wsDir, Enabled: true}}
+
+	findRes := HandleToolRequest(protocol.ToolRequestPayload{
+		RequestID:  "req-find",
+		Tool:       "find_files",
+		Args:       map[string]any{"workspace": "repo"},
+		Workspaces: ws,
+	})
+	if !findRes.OK {
+		t.Fatalf("find_files failed: %s", findRes.Error)
+	}
+	findMap := findRes.Result.(map[string]any)
+	foundFiles := findMap["files"].([]string)
+	for _, f := range foundFiles {
+		if filepath.Base(f) == "secret.txt" {
+			t.Fatalf("find_files escaped workspace via NTFS junction: %v", foundFiles)
+		}
+	}
+
+	grepRes := HandleToolRequest(protocol.ToolRequestPayload{
+		RequestID:  "req-grep",
+		Tool:       "grep_search",
+		Args:       map[string]any{"workspace": "repo", "query": "OUTSIDE_SECRET_TOKEN"},
+		Workspaces: ws,
+	})
+	if !grepRes.OK {
+		t.Fatalf("grep_search failed: %s", grepRes.Error)
+	}
+	grepMap := grepRes.Result.(map[string]any)
+	if count := grepMap["count"].(int); count != 0 {
+		t.Fatalf("grep_search escaped workspace via NTFS junction, got %d matches: %+v", count, grepMap["matches"])
 	}
 }

@@ -162,15 +162,24 @@ export function scanSkills(
       } catch {
         continue;
       }
-      if (visitedDirs.has(curReal)) continue;
+      if (!isInsideRoot(curReal, realRoot) || visitedDirs.has(curReal)) continue;
       visitedDirs.add(curReal);
 
       const skillFilePath = path.join(curReal, "SKILL.md");
-      if (fs.existsSync(skillFilePath)) {
+      let skillFileReal: string | null = null;
+      try {
+        const resolvedFile = resolveRealPathSafe(skillFilePath);
+        if (isInsideRoot(resolvedFile, realRoot) && fs.existsSync(resolvedFile)) {
+          skillFileReal = resolvedFile;
+        }
+      } catch {
+        skillFileReal = null;
+      }
+      if (skillFileReal) {
         try {
-          const st = fs.statSync(skillFilePath);
+          const st = fs.statSync(skillFileReal);
           if (st.isFile() && st.size <= MAX_SKILL_READ_BYTES) {
-            const buf = fs.readFileSync(skillFilePath);
+            const buf = fs.readFileSync(skillFileReal);
             if (!buf.subarray(0, 8192).includes(0)) {
               const { name, description } = parseSkillMarkdown(
                 buf.toString("utf8"),
@@ -185,7 +194,7 @@ export function scanSkills(
                   source: spec.source,
                   rootPath: realRoot,
                   skillDir: curReal,
-                  skillFile: skillFilePath
+                  skillFile: skillFileReal
                 });
               }
             }

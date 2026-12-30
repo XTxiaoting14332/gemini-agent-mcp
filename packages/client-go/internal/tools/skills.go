@@ -201,29 +201,31 @@ func ScanSkills(autoDiscover bool, customPaths []string) map[string]any {
 			stack = stack[:len(stack)-1]
 
 			curReal, err := security.ResolveRealPathSafe(cur.dir)
-			if err != nil || visitedDirs[curReal] {
+			if err != nil || !security.IsInsideRoot(curReal, realRoot) || visitedDirs[curReal] {
 				continue
 			}
 			visitedDirs[curReal] = true
 
 			skillFilePath := filepath.Join(curReal, "SKILL.md")
-			if st, err := os.Stat(skillFilePath); err == nil && !st.IsDir() && st.Size() <= maxSkillReadBytes {
-				if data, err := os.ReadFile(skillFilePath); err == nil && !looksBinary(data) {
-					name, desc := parseSkillMarkdown(string(data), filepath.Base(cur.dir))
-					key := strings.ToLower(name)
-					if name != "" && !seenSkillNames[key] {
-						seenSkillNames[key] = true
-						skills = append(skills, scannedSkill{
-							Name:        name,
-							Description: desc,
-							Source:      spec.source,
-							RootPath:    realRoot,
-							SkillDir:    curReal,
-							SkillFile:   skillFilePath,
-						})
+			if skillFileReal, err := security.ResolveRealPathSafe(skillFilePath); err == nil && security.IsInsideRoot(skillFileReal, realRoot) {
+				if st, err := os.Stat(skillFileReal); err == nil && !st.IsDir() && st.Size() <= maxSkillReadBytes {
+					if data, err := os.ReadFile(skillFileReal); err == nil && !looksBinary(data) {
+						name, desc := parseSkillMarkdown(string(data), filepath.Base(cur.dir))
+						key := strings.ToLower(name)
+						if name != "" && !seenSkillNames[key] {
+							seenSkillNames[key] = true
+							skills = append(skills, scannedSkill{
+								Name:        name,
+								Description: desc,
+								Source:      spec.source,
+								RootPath:    realRoot,
+								SkillDir:    curReal,
+								SkillFile:   skillFileReal,
+							})
+						}
 					}
+					continue
 				}
-				continue
 			}
 
 			if cur.depth >= maxSkillDepth {

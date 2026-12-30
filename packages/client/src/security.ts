@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Workspace } from "@gemini-mcp/shared";
 
+const MAX_SYMLINK_RESOLVE_DEPTH = 40;
+
 export interface ResolvedWorkspacePath {
   resolvedPath: string;
   workspace: Workspace;
@@ -10,30 +12,76 @@ export interface ResolvedWorkspacePath {
 
 /**
  * Resolves the realpath of an existing file/dir, or for a not-yet-existing path,
- * walks up to the nearest existing ancestor, takes its realpath, and re-attaches
- * the remaining segments. Prevents symlink and '..' traversal escapes.
+ * walks up to the nearest existing ancestor (via lstat, so dangling symlinks are
+ * detected), resolves symlinks recursively, and re-attaches remaining segments.
+ * Fails closed if a symlink cannot be resolved.
  */
-export function resolveRealPathSafe(targetPath: string): string {
+export function resolveRealPathSafe(targetPath: string, depth = 0): string {
+  if (depth > MAX_SYMLINK_RESOLVE_DEPTH) {
+    throw new Error(`Too many levels of symbolic links while resolving '${targetPath}'`);
+  }
   const abs = path.resolve(targetPath);
   const missingSegments: string[] = [];
   let cursor = abs;
+  let cursorStat: fs.Stats | null = null;
 
-  while (!fs.existsSync(cursor)) {
-    const parent = path.dirname(cursor);
-    if (parent === cursor) {
+  while (true) {
+    try {
+      cursorStat = fs.lstatSync(cursor);
       break;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        break;
+      }
+      missingSegments.unshift(path.basename(cursor));
+      cursor = parent;
     }
-    missingSegments.unshift(path.basename(cursor));
-    cursor = parent;
   }
 
-  const realBase = fs.existsSync(cursor) ? fs.realpathSync(cursor) : cursor;
+  let realBase = cursor;
+  if (cursorStat) {
+    try {
+      realBase = fs.realpathSync(cursor);
+    } catch (evalErr) {
+      if (cursorStat.isSymbolicLink()) {
+        let linkTarget = fs.readlinkSync(cursor);
+        if (process.platform === "win32" && linkTarget.startsWith("\\??\\")) {
+          linkTarget = linkTarget.slice(4);
+        }
+        if (!path.isAbsolute(linkTarget)) {
+          linkTarget = path.join(path.dirname(cursor), linkTarget);
+        }
+        realBase = resolveRealPathSafe(linkTarget, depth + 1);
+      } else {
+        throw evalErr;
+      }
+    }
+  }
+
   return path.join(realBase, ...missingSegments);
 }
 
+function samePath(a: string, b: string): boolean {
+  const ca = path.normalize(a);
+  const cb = path.normalize(b);
+  if (process.platform === "win32") {
+    return ca.toLowerCase() === cb.toLowerCase();
+  }
+  return ca === cb;
+}
+
 export function isInsideRoot(candidate: string, root: string): boolean {
-  const rel = path.relative(root, candidate);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  const rootNorm = path.normalize(root);
+  const candNorm = path.normalize(candidate);
+  const rel =
+    process.platform === "win32"
+      ? path.relative(rootNorm.toLowerCase(), candNorm.toLowerCase())
+      : path.relative(rootNorm, candNorm);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
 }
 
 function formatEnabledWorkspaces(enabled: Workspace[]): string {
@@ -71,7 +119,9 @@ export function resolveSafePath(
   let matchedWs: Workspace | undefined;
   if (typeof workspaceArg === "string" && workspaceArg.trim().length > 0) {
     const needle = workspaceArg.trim();
-    matchedWs = enabled.find((w) => w.id === needle || w.name === needle || w.path === needle);
+    matchedWs = enabled.find(
+      (w) => w.id === needle || w.name === needle || samePath(w.path, needle)
+    );
     if (!matchedWs) {
       throw new Error(`Enabled workspace '${needle}' not found. Enabled workspaces: ${wsHint}`);
     }
@@ -110,11 +160,15 @@ export function resolveSafePath(
     if (!candidateAbs) {
       const existingMatches: Array<{ ws: Workspace; cand: string }> = [];
       for (const ws of enabled) {
-        const cand = path.join(ws.path, rawPath);
-        const realCand = resolveRealPathSafe(cand);
-        const realRoot = resolveRealPathSafe(ws.path);
-        if (isInsideRoot(realCand, realRoot) && fs.existsSync(realCand)) {
-          existingMatches.push({ ws, cand });
+        try {
+          const cand = path.join(ws.path, rawPath);
+          const realCand = resolveRealPathSafe(cand);
+          const realRoot = resolveRealPathSafe(ws.path);
+          if (isInsideRoot(realCand, realRoot) && fs.existsSync(realCand)) {
+            existingMatches.push({ ws, cand });
+          }
+        } catch {
+          // ignore unresolvable candidate
         }
       }
       if (existingMatches.length === 1) {
