@@ -2,11 +2,12 @@ import {
   MCP_TOOLS,
   type DeviceRoutingRule,
   type DeviceSummary,
+  type ExecutionMode,
   type McpToolDefinition,
   type UpstreamMcpState,
   type Workspace
 } from "@gemini-mcp/shared";
-import type { McpToolCallResult } from "./mcp.js";
+import { applyBypassToolOverrides, type McpToolCallResult } from "./mcp.js";
 
 export const ALL_DEVICES_ID = "all";
 export const SCOPED_ID_SEPARATOR = "::";
@@ -394,7 +395,8 @@ export const LIST_DEVICES_TOOL: McpToolDefinition = {
 
 export function buildMultiDeviceUpstreamTools(
   devices: DeviceSummary[],
-  upstreamByDevice: Map<string, UpstreamMcpState>
+  upstreamByDevice: Map<string, UpstreamMcpState>,
+  executionModesByDevice?: Map<string, ExecutionMode>
 ): McpToolDefinition[] {
   const defs: McpToolDefinition[] = [];
   const seen = new Set<string>();
@@ -407,6 +409,8 @@ export function buildMultiDeviceUpstreamTools(
 
     const state = upstreamByDevice.get(dev.deviceId);
     if (!state || !Array.isArray(state.servers)) continue;
+    const devMode = executionModesByDevice?.get(dev.deviceId) ?? "auto";
+    const devBypass = devMode === "bypass" && !rules.forceApproval;
 
     for (const srv of state.servers) {
       if (!srv.enabled) continue;
@@ -420,7 +424,7 @@ export function buildMultiDeviceUpstreamTools(
             ? { ...tool.inputSchema }
             : { type: "object", properties: {} };
 
-        const needsApprovalFields = srv.requireApproval || rules.forceApproval;
+        const needsApprovalFields = rules.forceApproval || (srv.requireApproval && !devBypass);
         if (needsApprovalFields) {
           const props =
             baseSchema.properties && typeof baseSchema.properties === "object"
@@ -454,13 +458,25 @@ export function buildMultiDeviceUpstreamTools(
 export function buildMultiDeviceTools(
   devices: DeviceSummary[],
   workspacesByDevice: Map<string, Workspace[]>,
-  upstreamByDevice?: Map<string, UpstreamMcpState>
+  upstreamByDevice?: Map<string, UpstreamMcpState>,
+  executionModesByDevice?: Map<string, ExecutionMode>
 ): McpToolDefinition[] {
   const exposed = devices.filter(isDeviceExposedInAll);
   const devicesHint = formatDevicesHint(exposed, workspacesByDevice);
   const requireDeviceInSchema = exposed.length > 1;
+  const onlineActionable = exposed.filter(
+    (d) => d.online && getEffectiveDeviceRules(d).accessMode !== "read_only"
+  );
+  const allBypass =
+    onlineActionable.length > 0 &&
+    onlineActionable.every(
+      (d) =>
+        executionModesByDevice?.get(d.deviceId) === "bypass" &&
+        !getEffectiveDeviceRules(d).forceApproval
+    );
 
-  const builtIns = MCP_TOOLS.map((tool) => {
+  const builtIns = MCP_TOOLS.map((rawTool) => {
+    const tool = applyBypassToolOverrides(rawTool, allBypass);
     const existingProps =
       tool.inputSchema.properties && typeof tool.inputSchema.properties === "object"
         ? (tool.inputSchema.properties as Record<string, unknown>)
@@ -502,7 +518,7 @@ export function buildMultiDeviceTools(
   });
 
   const upstreamDefs = upstreamByDevice
-    ? buildMultiDeviceUpstreamTools(exposed, upstreamByDevice)
+    ? buildMultiDeviceUpstreamTools(exposed, upstreamByDevice, executionModesByDevice)
     : [];
 
   return [LIST_DEVICES_TOOL, ...builtIns, ...upstreamDefs];
@@ -510,14 +526,23 @@ export function buildMultiDeviceTools(
 
 export function buildMultiDeviceInstructions(
   devices: DeviceSummary[],
-  workspacesByDevice: Map<string, Workspace[]>
+  workspacesByDevice: Map<string, Workspace[]>,
+  executionModesByDevice?: Map<string, ExecutionMode>
 ): string {
   const exposed = devices.filter(isDeviceExposedInAll);
   const devicesHint = formatDevicesHint(exposed, workspacesByDevice);
+  let hasBypassDevice = false;
   const ruleLines = exposed
     .map((d) => {
       const r = getEffectiveDeviceRules(d);
       const parts: string[] = [`access=${r.accessMode}`];
+      const mode = executionModesByDevice?.get(d.deviceId);
+      if (mode) {
+        parts.push(`execution_mode=${mode}`);
+        if (mode === "bypass" && !r.forceApproval) {
+          hasBypassDevice = true;
+        }
+      }
       if (r.forceApproval) parts.push("force_approval=true");
       if (r.tags.length > 0) parts.push(`tags=[${r.tags.join(", ")}]`);
       if (r.routingHint) parts.push(`hint="${r.routingHint}"`);
@@ -525,15 +550,19 @@ export function buildMultiDeviceInstructions(
     })
     .join("\n");
 
+  const approvalRule = hasBypassDevice
+    ? "6. Simple 1-2 step tasks need no todo list; for multi-step/long tasks (3+ steps, multi-file or cross-device changes), call manage_todo_list (action='set', omitting 'device' for the unified cross-device checklist), update as you progress, and call action='clear' when finished. For devices with execution_mode=bypass (and without force_approval=true), run_command and start_background_command execute immediately without approval prompts—call them directly without asking the user for confirmation first. Only ask the user to reply '允许' or '拒绝' if a tool returns APPROVAL_REQUIRED."
+    : "6. Simple 1-2 step tasks need no todo list; for multi-step/long tasks (3+ steps, multi-file or cross-device changes), call manage_todo_list (action='set', omitting 'device' for the unified cross-device checklist), update as you progress, and call action='clear' when finished. Whenever a tool returns APPROVAL_REQUIRED, ask the user to reply '允许' or '拒绝'.";
+
   return [
     "Unified multi-device local-machine coding harness connected via WebSocket Relay (/mcp/all).",
     "Multi-device routing rules:",
     "1. Call list_devices first whenever you are unsure which machine has the target repository, OS, or tool.",
     "2. Always pass the 'device' parameter (device_id, name, or hostname) for workspace, file, git, skill, and command operations. Mounted local upstream MCP tools are namespaced as dev__<deviceId>__<tool>.",
-    "3. Strictly respect each device's access_mode ('read_only' devices forbid writes, commands, and upstream MCP calls), force_approval policy, tags, and routing_hint.",
+    "3. Strictly respect each device's access_mode ('read_only' devices forbid writes, commands, and upstream MCP calls), execution_mode, force_approval policy, tags, and routing_hint.",
     "4. Never guess or silently switch devices for mutating operations (write_file, edit_file, delete_file, run_command, start_background_command). If the user's target device is ambiguous, ask the user before acting.",
     "5. Keep device-scoped approval_id and job_id values verbatim when following up with run_command, start_background_command, reject_command, get_command_output, kill_command, or upstream MCP tools.",
-    "6. Simple 1-2 step tasks need no todo list; for multi-step/long tasks (3+ steps, multi-file or cross-device changes), call manage_todo_list (action='set', omitting 'device' for the unified cross-device checklist), update as you progress, and call action='clear' when finished. Whenever a tool returns APPROVAL_REQUIRED, ask the user to reply '允许' or '拒绝'.",
+    approvalRule,
     "",
     `Active devices summary: ${devicesHint}`,
     ...(ruleLines ? ["", "Per-device rules:", ruleLines] : [])

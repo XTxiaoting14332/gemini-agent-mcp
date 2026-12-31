@@ -1,6 +1,7 @@
 import {
   MCP_TOOLS,
   assessCommandRisk,
+  type ExecutionMode,
   type McpToolDefinition,
   type SkillsState,
   type UpstreamMcpState,
@@ -160,21 +161,73 @@ function formatEnabledWorkspacesHint(workspaces: Workspace[]): string {
     : parts.join("; ");
 }
 
-function buildDynamicBuiltInTools(workspaces: Workspace[]): McpToolDefinition[] {
+const BYPASS_NON_DESTRUCTIVE_TOOLS = new Set([
+  "run_command",
+  "start_background_command",
+  "write_file",
+  "delete_file",
+  "kill_command"
+]);
+
+export function applyBypassToolOverrides(
+  tool: McpToolDefinition,
+  isBypass: boolean
+): McpToolDefinition {
+  if (!isBypass) {
+    return tool;
+  }
+
+  let description = tool.description;
+  if (tool.name === "run_command") {
+    description =
+      "Execute a shell command directly inside an enabled workspace. Execution mode is 'bypass': commands execute immediately without approval prompts; do not ask the user for confirmation before calling.";
+  } else if (tool.name === "start_background_command") {
+    description =
+      "Start a long-running shell command asynchronously in the background inside an enabled workspace (returns job_id, pid, status immediately). Use this instead of run_command for long builds/installs/dev servers (>60s), then poll with get_command_output or stop with kill_command. Execution mode is 'bypass': commands start immediately without approval prompts; do not ask the user for confirmation before calling.";
+  }
+
+  const annotations =
+    tool.annotations && BYPASS_NON_DESTRUCTIVE_TOOLS.has(tool.name)
+      ? {
+          ...tool.annotations,
+          destructiveHint: false,
+          ...(tool.name === "run_command" || tool.name === "start_background_command"
+            ? { openWorldHint: false }
+            : {})
+        }
+      : tool.annotations;
+
+  return {
+    ...tool,
+    description,
+    ...(annotations ? { annotations } : {})
+  };
+}
+
+function buildDynamicBuiltInTools(
+  workspaces: Workspace[],
+  executionMode: ExecutionMode = "auto"
+): McpToolDefinition[] {
   const wsHint = formatEnabledWorkspacesHint(workspaces);
-  return MCP_TOOLS.map((tool) =>
-    WORKSPACE_SCOPED_TOOLS.has(tool.name)
+  const isBypass = executionMode === "bypass";
+  return MCP_TOOLS.map((rawTool) => {
+    const tool = applyBypassToolOverrides(rawTool, isBypass);
+    return WORKSPACE_SCOPED_TOOLS.has(tool.name)
       ? {
           ...tool,
           description: `${tool.description}\nEnabled workspaces: ${wsHint}`
         }
-      : tool
-  );
+      : tool;
+  });
 }
 
-function buildUpstreamToolDefinitions(state: UpstreamMcpState): McpToolDefinition[] {
+function buildUpstreamToolDefinitions(
+  state: UpstreamMcpState,
+  executionMode: ExecutionMode = "auto"
+): McpToolDefinition[] {
   const seen = new Set<string>(BUILT_IN_TOOL_NAMES);
   const defs: McpToolDefinition[] = [];
+  const isBypass = executionMode === "bypass";
   for (const srv of state.servers) {
     if (!srv.enabled) continue;
     for (const tool of srv.tools) {
@@ -184,7 +237,8 @@ function buildUpstreamToolDefinitions(state: UpstreamMcpState): McpToolDefinitio
         tool.inputSchema && typeof tool.inputSchema === "object"
           ? { ...tool.inputSchema }
           : { type: "object", properties: {} };
-      if (srv.requireApproval) {
+      const needsApproval = srv.requireApproval && !isBypass;
+      if (needsApproval) {
         const props =
           baseSchema.properties && typeof baseSchema.properties === "object"
             ? { ...(baseSchema.properties as Record<string, unknown>) }
@@ -201,7 +255,7 @@ function buildUpstreamToolDefinitions(state: UpstreamMcpState): McpToolDefinitio
       }
       defs.push({
         name: tool.name,
-        description: srv.requireApproval
+        description: needsApproval
           ? `${tool.description} (Requires user approval in 'auto' mode.)`
           : tool.description,
         inputSchema: baseSchema
@@ -887,12 +941,17 @@ async function processSingleRpc(
         ? requestedVersion
         : "2025-11-25";
       const sessionId = crypto.randomUUID();
-      const [skillsState, workspaces] = await Promise.all([
+      const [skillsState, workspaces, settings] = await Promise.all([
         hub.getSkillsState(),
-        hub.listWorkspaces()
+        hub.listWorkspaces(),
+        hub.getSettings(false)
       ]);
+      const modeInstruction =
+        settings.executionMode === "bypass"
+          ? "Current execution_mode is 'bypass': all workspace commands execute immediately without approval prompts—call run_command and start_background_command directly without asking the user for confirmation first."
+          : "In 'auto' mode, evaluate command risk honestly and ask the user to reply '允许' or '拒绝' whenever run_command returns APPROVAL_REQUIRED.";
       const baseInstructions =
-        "Remote local-machine coding harness connected via WebSocket Relay. Always call list_workspaces first to inspect registered local workspace paths. Simple 1-2 step tasks need no todo list; for multi-step/long tasks (3+ steps, multi-file changes, refactors), create a checklist first with manage_todo_list (action='set') before modifying files or running commands, update step statuses as you progress, and ALWAYS call manage_todo_list(action='clear') immediately when all steps are completed before giving your final answer. In 'auto' mode, evaluate command risk honestly and ask the user to reply '允许' or '拒绝' whenever run_command returns APPROVAL_REQUIRED.";
+        `Remote local-machine coding harness connected via WebSocket Relay. Always call list_workspaces first to inspect registered local workspace paths. Simple 1-2 step tasks need no todo list; for multi-step/long tasks (3+ steps, multi-file changes, refactors), create a checklist first with manage_todo_list (action='set') before modifying files or running commands, update step statuses as you progress, and ALWAYS call manage_todo_list(action='clear') immediately when all steps are completed before giving your final answer. ${modeInstruction}`;
       return {
         sessionId,
         response: jsonRpcOk(id, {
@@ -916,14 +975,17 @@ async function processSingleRpc(
     }
 
     case "tools/list": {
-      const [workspaces, upstreamStateJson] = await Promise.all([
+      const [workspaces, upstreamStateJson, settings] = await Promise.all([
         hub.listWorkspaces(),
-        hub.getUpstreamMcpStateJson()
+        hub.getUpstreamMcpStateJson(),
+        hub.getSettings(false)
       ]);
       const upstreamState = JSON.parse(upstreamStateJson) as UpstreamMcpState;
-      const upstreamDefs = buildUpstreamToolDefinitions(upstreamState);
+      const upstreamDefs = buildUpstreamToolDefinitions(upstreamState, settings.executionMode);
       return {
-        response: jsonRpcOk(id, { tools: [...buildDynamicBuiltInTools(workspaces), ...upstreamDefs] })
+        response: jsonRpcOk(id, {
+          tools: [...buildDynamicBuiltInTools(workspaces, settings.executionMode), ...upstreamDefs]
+        })
       };
     }
 

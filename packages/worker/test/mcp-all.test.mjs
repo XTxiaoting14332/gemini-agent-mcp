@@ -984,3 +984,51 @@ test("globalGatewayToken rotation immediately revokes client_credentials OAuth t
   );
   assert.equal(adminAfterRes.status, 200);
 });
+
+test("bypass mode propagates execution_mode and relaxes destructiveHint/descriptions when all actionable devices are bypass", () => {
+  const allBypassModes = new Map([
+    ["win-dev", "bypass"],
+    ["gcp-vps", "bypass"]
+  ]);
+  const bypassTools = buildMultiDeviceTools(DEVICES, WORKSPACES_BY_DEVICE, undefined, allBypassModes);
+  const runCmd = bypassTools.find((t) => t.name === "run_command");
+  const bgCmd = bypassTools.find((t) => t.name === "start_background_command");
+  const writeFile = bypassTools.find((t) => t.name === "write_file");
+  const deleteFile = bypassTools.find((t) => t.name === "delete_file");
+  const killCmd = bypassTools.find((t) => t.name === "kill_command");
+
+  assert.ok(runCmd && bgCmd && writeFile && deleteFile && killCmd);
+  assert.doesNotMatch(runCmd.description, /APPROVAL_REQUIRED/);
+  assert.match(runCmd.description, /bypass/i);
+  assert.equal(runCmd.annotations?.destructiveHint, false);
+  assert.equal(runCmd.annotations?.openWorldHint, false);
+  assert.equal(bgCmd.annotations?.destructiveHint, false);
+  assert.equal(bgCmd.annotations?.openWorldHint, false);
+  assert.equal(writeFile.annotations?.destructiveHint, false);
+  assert.equal(deleteFile.annotations?.destructiveHint, false);
+  assert.equal(killCmd.annotations?.destructiveHint, false);
+
+  const bypassInstructions = buildMultiDeviceInstructions(DEVICES, WORKSPACES_BY_DEVICE, allBypassModes);
+  assert.match(bypassInstructions, /execution_mode=bypass/);
+  assert.match(bypassInstructions, /without asking the user for confirmation first/);
+
+  // Mixed mode (one auto, one bypass) keeps conservative destructiveHint=true
+  const mixedModes = new Map([
+    ["win-dev", "bypass"],
+    ["gcp-vps", "auto"]
+  ]);
+  const mixedTools = buildMultiDeviceTools(DEVICES, WORKSPACES_BY_DEVICE, undefined, mixedModes);
+  const mixedRunCmd = mixedTools.find((t) => t.name === "run_command");
+  assert.equal(mixedRunCmd?.annotations?.destructiveHint, true);
+  assert.match(mixedRunCmd?.description ?? "", /APPROVAL_REQUIRED/);
+
+  // forceApproval overrides bypass
+  const forcedDevices = DEVICES.map((d) =>
+    d.deviceId === "win-dev"
+      ? { ...d, rules: { enabledInAll: true, accessMode: "full", forceApproval: true, tags: [], routingHint: "" } }
+      : d
+  );
+  const forcedTools = buildMultiDeviceTools(forcedDevices, WORKSPACES_BY_DEVICE, undefined, allBypassModes);
+  const forcedRunCmd = forcedTools.find((t) => t.name === "run_command");
+  assert.equal(forcedRunCmd?.annotations?.destructiveHint, true);
+});

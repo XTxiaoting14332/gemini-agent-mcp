@@ -1,4 +1,4 @@
-import type { DeviceSummary, TodoItemStatus, UpstreamMcpState, Workspace } from "@gemini-mcp/shared";
+import type { DeviceSummary, ExecutionMode, TodoItemStatus, UpstreamMcpState, Workspace } from "@gemini-mcp/shared";
 import { constantTimeEquals } from "./auth.js";
 import type { Env } from "./env.js";
 import {
@@ -95,6 +95,31 @@ async function fetchOnlineUpstreamMap(
   return map;
 }
 
+async function fetchOnlineExecutionModesMap(
+  env: Env,
+  devices: DeviceSummary[]
+): Promise<Map<string, ExecutionMode>> {
+  const map = new Map<string, ExecutionMode>();
+  const online = devices.filter((d) => d.online && isDeviceExposedInAll(d));
+  const settled = await Promise.allSettled(
+    online.map(async (d) => {
+      const hub = env.RELAY_HUB.getByName(d.deviceId);
+      if (typeof hub.getSettings !== "function") {
+        return { deviceId: d.deviceId, mode: "auto" as ExecutionMode };
+      }
+      const settings = await withTimeout(hub.getSettings(false), FANOUT_TIMEOUT_MS);
+      const mode: ExecutionMode = settings?.executionMode === "bypass" ? "bypass" : "auto";
+      return { deviceId: d.deviceId, mode };
+    })
+  );
+  for (const item of settled) {
+    if (item.status === "fulfilled") {
+      map.set(item.value.deviceId, item.value.mode);
+    }
+  }
+  return map;
+}
+
 async function handleMultiDeviceToolCall(
   env: Env,
   registry: DurableObjectStub<RegistryHub>,
@@ -107,7 +132,10 @@ async function handleMultiDeviceToolCall(
   if (name === "list_devices") {
     const includeOffline = args.include_offline !== false;
     const filtered = includeOffline ? exposedDevices : exposedDevices.filter((d) => d.online);
-    const workspacesMap = await fetchOnlineWorkspacesMap(env, filtered);
+    const [workspacesMap, executionModesMap] = await Promise.all([
+      fetchOnlineWorkspacesMap(env, filtered),
+      fetchOnlineExecutionModesMap(env, filtered)
+    ]);
     return mcpTextResult({
       endpoint: "/mcp/all",
       total_devices: exposedDevices.length,
@@ -125,6 +153,7 @@ async function handleMultiDeviceToolCall(
           online: d.online,
           last_seen_at: d.lastSeenAt,
           access_mode: rules.accessMode,
+          execution_mode: executionModesMap.get(d.deviceId) ?? "auto",
           force_approval: rules.forceApproval,
           tags: rules.tags,
           routing_hint: rules.routingHint,
@@ -477,7 +506,10 @@ async function processMultiDeviceRpc(
         : "2025-11-25";
       const sessionId = crypto.randomUUID();
       const devices = await registry.listDevices();
-      const workspacesMap = await fetchOnlineWorkspacesMap(env, devices);
+      const [workspacesMap, executionModesMap] = await Promise.all([
+        fetchOnlineWorkspacesMap(env, devices),
+        fetchOnlineExecutionModesMap(env, devices)
+      ]);
       return {
         sessionId,
         response: jsonRpcOk(id, {
@@ -491,7 +523,7 @@ async function processMultiDeviceRpc(
             name: "gemini-mcp-gateway-all",
             version: "1.0.0"
           },
-          instructions: buildMultiDeviceInstructions(devices, workspacesMap)
+          instructions: buildMultiDeviceInstructions(devices, workspacesMap, executionModesMap)
         })
       };
     }
@@ -502,13 +534,14 @@ async function processMultiDeviceRpc(
 
     case "tools/list": {
       const devices = await registry.listDevices();
-      const [workspacesMap, upstreamMap] = await Promise.all([
+      const [workspacesMap, upstreamMap, executionModesMap] = await Promise.all([
         fetchOnlineWorkspacesMap(env, devices),
-        fetchOnlineUpstreamMap(env, devices)
+        fetchOnlineUpstreamMap(env, devices),
+        fetchOnlineExecutionModesMap(env, devices)
       ]);
       return {
         response: jsonRpcOk(id, {
-          tools: buildMultiDeviceTools(devices, workspacesMap, upstreamMap)
+          tools: buildMultiDeviceTools(devices, workspacesMap, upstreamMap, executionModesMap)
         })
       };
     }
