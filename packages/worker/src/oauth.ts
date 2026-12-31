@@ -107,6 +107,7 @@ interface OAuthTokenPayload {
   deviceId: string;
   scopeMode?: "single" | "all";
   pwVersion?: number;
+  globalGwDigest?: string;
   clientId: string;
   gwDigest: string;
   exp: number;
@@ -117,7 +118,8 @@ export async function verifyOAuthAccessToken(
   expectedDeviceId: string,
   currentGatewayToken: string,
   env: Env,
-  currentAdminPwVersion?: number
+  currentAdminPwVersion?: number,
+  currentGlobalGatewayToken?: string
 ): Promise<boolean> {
   if (!token.startsWith("gmcp_oauth_")) {
     return false;
@@ -131,11 +133,21 @@ export async function verifyOAuthAccessToken(
     return false;
   }
   if (payload.scopeMode === "all") {
-    return (
+    const pwOk =
       typeof payload.pwVersion === "number" &&
       typeof currentAdminPwVersion === "number" &&
-      payload.pwVersion === currentAdminPwVersion
-    );
+      payload.pwVersion === currentAdminPwVersion;
+    if (!pwOk) {
+      return false;
+    }
+    if (typeof payload.globalGwDigest === "string" && payload.globalGwDigest.length > 0) {
+      if (!currentGlobalGatewayToken) {
+        return false;
+      }
+      const expectedGlobalDigest = await digestPrefix(currentGlobalGatewayToken);
+      return constantTimeEquals(payload.globalGwDigest, expectedGlobalDigest);
+    }
+    return true;
   }
   if (payload.deviceId !== expectedDeviceId) {
     return false;
@@ -147,7 +159,8 @@ export async function verifyOAuthAccessToken(
 export async function verifyAllDevicesOAuthAccessToken(
   token: string,
   env: Env,
-  currentAdminPwVersion: number
+  currentAdminPwVersion: number,
+  currentGlobalGatewayToken?: string
 ): Promise<boolean> {
   if (!token.startsWith("gmcp_oauth_")) {
     return false;
@@ -160,11 +173,21 @@ export async function verifyAllDevicesOAuthAccessToken(
   if (payload.exp <= Math.floor(Date.now() / 1000)) {
     return false;
   }
-  return (
-    payload.scopeMode === "all" &&
-    typeof payload.pwVersion === "number" &&
-    payload.pwVersion === currentAdminPwVersion
-  );
+  if (
+    payload.scopeMode !== "all" ||
+    typeof payload.pwVersion !== "number" ||
+    payload.pwVersion !== currentAdminPwVersion
+  ) {
+    return false;
+  }
+  if (typeof payload.globalGwDigest === "string" && payload.globalGwDigest.length > 0) {
+    if (!currentGlobalGatewayToken) {
+      return false;
+    }
+    const expectedGlobalDigest = await digestPrefix(currentGlobalGatewayToken);
+    return constantTimeEquals(payload.globalGwDigest, expectedGlobalDigest);
+  }
+  return true;
 }
 
 export function getPublicOrigin(request: Request, url: URL): string {
@@ -966,7 +989,8 @@ export async function handleOAuthAndMetadata(
           return Response.json({ error: "invalid_client" }, { status: 401, headers: corsHeaders });
         }
         const globalGatewayToken = await registry.getGlobalGatewayToken();
-        let okAll = await constantTimeEquals(clientSecret, globalGatewayToken);
+        const matchedGlobalToken = await constantTimeEquals(clientSecret, globalGatewayToken);
+        let okAll = matchedGlobalToken;
         if (!okAll) {
           const adminCheck = await registry.verifyAdminPassword(clientSecret);
           okAll = adminCheck.ok;
@@ -975,6 +999,7 @@ export async function handleOAuthAndMetadata(
           return Response.json({ error: "invalid_client" }, { status: 401, headers: corsHeaders });
         }
         const pwVersion = await registry.getPasswordVersion();
+        const globalGwDigest = matchedGlobalToken ? await digestPrefix(globalGatewayToken) : undefined;
         const now = Math.floor(Date.now() / 1000);
         const accessToken = `gmcp_oauth_${await signPayload(
           {
@@ -982,6 +1007,7 @@ export async function handleOAuthAndMetadata(
             deviceId: "all",
             scopeMode: "all",
             pwVersion,
+            ...(globalGwDigest ? { globalGwDigest } : {}),
             clientId: clientId || "all",
             gwDigest: "",
             exp: now + 60 * 60 * 24 * 7

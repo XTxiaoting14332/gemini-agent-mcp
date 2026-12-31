@@ -12,7 +12,7 @@ import {
   rewriteResultWithScopedIds
 } from "../.test-dist/mcp-all-helpers.js";
 import { handleAllDevicesMcpRequest } from "../.test-dist/mcp-all.js";
-import { handleOAuthAndMetadata, isAllDevicesResource } from "../.test-dist/oauth.js";
+import { handleOAuthAndMetadata, isAllDevicesResource, verifyOAuthAccessToken } from "../.test-dist/oauth.js";
 
 const DEVICES = [
   {
@@ -862,4 +862,125 @@ test("Phase 2 second-review + Phase 3: disabled duplicate name resolution, upstr
   });
   assert.equal(writeResp.result.isError, undefined);
   assert.equal(deviceTodoGateCalls, 0);
+});
+
+test("globalGatewayToken rotation immediately revokes client_credentials OAuth tokens", async () => {
+  let currentGlobalToken = "gmcp_all_initial_secret";
+  let currentPwVersion = 3;
+  const registry = {
+    async listDevices() {
+      return [DEVICES[0]];
+    },
+    async getGlobalGatewayToken() {
+      return currentGlobalToken;
+    },
+    async getPasswordVersion() {
+      return currentPwVersion;
+    },
+    async verifyAdminPassword(pw) {
+      return { ok: pw === "admin-secret", pwVersion: currentPwVersion };
+    }
+  };
+  const env = {
+    SESSION_SECRET: "test-session-secret-rotate",
+    RELAY_HUB: {
+      getByName() {
+        return {
+          async listWorkspaces() {
+            return [];
+          }
+        };
+      }
+    }
+  };
+
+  // Mint OAuth token using globalGatewayToken via client_credentials
+  const tokUrl = new URL("https://gw.example.com/oauth/d/all/token");
+  const tokenResp = await handleOAuthAndMetadata(
+    new Request(tokUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "client_credentials",
+        client_id: "all",
+        client_secret: currentGlobalToken
+      })
+    }),
+    env,
+    registry,
+    tokUrl,
+    {}
+  );
+  assert.equal(tokenResp.status, 200);
+  const { access_token: globalTokenOAuth } = await tokenResp.json();
+  assert.ok(globalTokenOAuth.startsWith("gmcp_oauth_"));
+
+  // Mint OAuth token using admin password via client_credentials
+  const adminTokenResp = await handleOAuthAndMetadata(
+    new Request(tokUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "client_credentials",
+        client_id: "all",
+        client_secret: "admin-secret"
+      })
+    }),
+    env,
+    registry,
+    tokUrl,
+    {}
+  );
+  assert.equal(adminTokenResp.status, 200);
+  const { access_token: adminOAuth } = await adminTokenResp.json();
+
+  // Before rotation: both tokens succeed on /mcp/all and single-device verification
+  const beforeRes = await handleAllDevicesMcpRequest(
+    new Request("https://gw.example.com/mcp/all", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${globalTokenOAuth}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })
+    }),
+    registry,
+    {},
+    env
+  );
+  assert.equal(beforeRes.status, 200);
+  assert.equal(
+    await verifyOAuthAccessToken(globalTokenOAuth, "win-dev", "dev_gw_tok", env, currentPwVersion, currentGlobalToken),
+    true
+  );
+
+  // Rotate globalGatewayToken without changing admin password
+  currentGlobalToken = "gmcp_all_rotated_secret";
+
+  // Old globalGatewayToken-minted OAuth token is immediately rejected on /mcp/all and single-device
+  const afterRes = await handleAllDevicesMcpRequest(
+    new Request("https://gw.example.com/mcp/all", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${globalTokenOAuth}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })
+    }),
+    registry,
+    {},
+    env
+  );
+  assert.equal(afterRes.status, 401);
+  assert.equal(
+    await verifyOAuthAccessToken(globalTokenOAuth, "win-dev", "dev_gw_tok", env, currentPwVersion, currentGlobalToken),
+    false
+  );
+
+  // Admin-password-minted OAuth token stays valid after globalGatewayToken rotation
+  const adminAfterRes = await handleAllDevicesMcpRequest(
+    new Request("https://gw.example.com/mcp/all", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminOAuth}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" })
+    }),
+    registry,
+    {},
+    env
+  );
+  assert.equal(adminAfterRes.status, 200);
 });

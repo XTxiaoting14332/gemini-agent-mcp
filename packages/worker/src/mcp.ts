@@ -1120,13 +1120,18 @@ export async function handleMcpRequest(
 
   let valid = await constantTimeEquals(presentedToken, secrets.gatewayToken);
   if (!valid && presentedToken.startsWith("gmcp_oauth_")) {
-    const adminPwVersion = await env.REGISTRY_HUB.getByName("global").getPasswordVersion();
+    const registry = env.REGISTRY_HUB.getByName("global");
+    const [adminPwVersion, globalGatewayToken] = await Promise.all([
+      registry.getPasswordVersion(),
+      registry.getGlobalGatewayToken()
+    ]);
     valid = await verifyOAuthAccessToken(
       presentedToken,
       deviceId,
       secrets.gatewayToken,
       env,
-      adminPwVersion
+      adminPwVersion,
+      globalGatewayToken
     );
   }
   if (!valid) {
