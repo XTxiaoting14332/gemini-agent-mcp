@@ -15,7 +15,11 @@ test("escalates high-risk Windows destructive and script commands", () => {
     "icacls C:\\secret /grant Everyone:F",
     "taskkill /f /im node.exe",
     "echo hacked > C:\\Windows\\System32\\drivers\\etc\\hosts",
-    "echo hacked > \\\\fileserver\\share\\pwn.txt"
+    "echo hacked > \\\\fileserver\\share\\pwn.txt",
+    "format C:",
+    "format.com D: /fs:ntfs /q",
+    "echo y | format E:",
+    "cmd /c format D: /q"
   ];
 
   for (const cmd of highRiskCases) {
@@ -44,7 +48,7 @@ test("escalates moderate-risk Windows filesystem and shell commands", () => {
 });
 
 test("keeps benign read-only commands safe", () => {
-  const safeCases = ["git status", "go test ./...", "node -v"];
+  const safeCases = ["git status", "go test ./...", "node -v", "npm run format", "ruff format .", "dotnet format", "dart format lib/"];
   for (const cmd of safeCases) {
     const res = assessCommandRisk(cmd, "safe", "read-only");
     assert.equal(res.effectiveRisk, "safe", `expected safe for: ${cmd}`);
