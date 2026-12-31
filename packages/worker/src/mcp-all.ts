@@ -729,8 +729,16 @@ export async function handleAllDevicesMcpRequest(
 
   let valid = false;
   if (presentedToken.startsWith("gmcp_oauth_")) {
-    const adminPwVersion = await registry.getPasswordVersion();
-    valid = await verifyAllDevicesOAuthAccessToken(presentedToken, env, adminPwVersion);
+    const [adminPwVersion, globalGatewayToken] = await Promise.all([
+      registry.getPasswordVersion(),
+      registry.getGlobalGatewayToken()
+    ]);
+    valid = await verifyAllDevicesOAuthAccessToken(
+      presentedToken,
+      env,
+      adminPwVersion,
+      globalGatewayToken
+    );
   } else {
     const globalGatewayToken = await registry.getGlobalGatewayToken();
     valid = await constantTimeEquals(presentedToken, globalGatewayToken);
