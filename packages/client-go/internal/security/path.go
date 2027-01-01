@@ -5,20 +5,40 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/gemini-mcp/client-go/internal/protocol"
 )
 
+const maxSymlinkResolveDepth = 40
+
 type ResolvedPath struct {
-	ResolvedPath string
-	Workspace    protocol.Workspace
-	RelativePath string
+	ResolvedPath  string
+	WorkspaceRoot string
+	Workspace     protocol.Workspace
+	RelativePath  string
 }
 
 // ResolveRealPathSafe resolves symlinks on the nearest existing ancestor
 // and re-attaches non-existent trailing path segments.
+// Fails closed if a symlink or Windows junction/reparse point cannot be resolved.
 func ResolveRealPathSafe(targetPath string) (string, error) {
+	return resolveRealPathSafe(targetPath, 0)
+}
+
+func normalizeWindowsLinkTarget(linkTarget string) string {
+	t := strings.TrimPrefix(linkTarget, `\??\`)
+	if len(t) >= 6 && strings.HasPrefix(t, `\\?\`) && t[5] == ':' {
+		t = t[4:]
+	}
+	return t
+}
+
+func resolveRealPathSafe(targetPath string, depth int) (string, error) {
+	if depth > maxSymlinkResolveDepth {
+		return "", fmt.Errorf("too many levels of symbolic links while resolving '%s'", targetPath)
+	}
 	abs, err := filepath.Abs(targetPath)
 	if err != nil {
 		return "", err
@@ -38,10 +58,39 @@ func ResolveRealPathSafe(targetPath string) (string, error) {
 		cursor = parent
 	}
 
+	// On Windows (Go 1.23+), NTFS junctions / mount points have ModeIrregular and are NOT
+	// expanded by filepath.EvalSymlinks. Walk every existing component from root to cursor
+	// and explicitly follow symlinks/junctions via os.Readlink.
+	if runtime.GOOS == "windows" {
+		if redirected, ok, err := expandFirstReparsePoint(cursor, missing); err != nil {
+			return "", err
+		} else if ok {
+			return resolveRealPathSafe(redirected, depth+1)
+		}
+	}
+
 	realBase := cursor
 	if _, err := os.Lstat(cursor); err == nil {
-		if resolved, err := filepath.EvalSymlinks(cursor); err == nil {
+		resolved, evalErr := filepath.EvalSymlinks(cursor)
+		if evalErr == nil {
 			realBase = resolved
+		} else if isLink, _ := IsLinkOrJunction(cursor); isLink {
+			// Dangling symlink or Windows junction/reparse point whose target does not exist
+			// or is inaccessible. Never fall back to the raw link path inside the workspace.
+			linkTarget, readErr := os.Readlink(cursor)
+			if readErr != nil {
+				return "", fmt.Errorf("failed to resolve symlink '%s': %w", cursor, evalErr)
+			}
+			if runtime.GOOS == "windows" {
+				linkTarget = normalizeWindowsLinkTarget(linkTarget)
+			}
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(cursor), linkTarget)
+			}
+			parts := append([]string{linkTarget}, missing...)
+			return resolveRealPathSafe(filepath.Join(parts...), depth+1)
+		} else {
+			return "", fmt.Errorf("failed to canonicalize path '%s': %w", cursor, evalErr)
 		}
 	}
 
@@ -49,15 +98,105 @@ func ResolveRealPathSafe(targetPath string) (string, error) {
 	return filepath.Join(parts...), nil
 }
 
-func IsInsideRoot(candidate, root string) bool {
-	rel, err := filepath.Rel(root, candidate)
+func expandFirstReparsePoint(existingPath string, trailing []string) (string, bool, error) {
+	vol := filepath.VolumeName(existingPath)
+	rest := strings.TrimPrefix(existingPath, vol)
+	rest = strings.TrimLeft(rest, `\/`)
+	if rest == "" {
+		return "", false, nil
+	}
+	segs := strings.FieldsFunc(rest, func(r rune) bool { return r == '\\' || r == '/' })
+	cur := vol + `\`
+	for i, seg := range segs {
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return "", false, nil
+		}
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			isLink, tagErr := IsLinkOrJunction(cur)
+			if tagErr != nil {
+				return "", false, fmt.Errorf("failed to inspect reparse point '%s': %w", cur, tagErr)
+			}
+			if !isLink {
+				// Non-redirecting reparse point (e.g. OneDrive Cloud Files placeholder).
+				continue
+			}
+			linkTarget, readErr := os.Readlink(cur)
+			if readErr != nil {
+				return "", false, fmt.Errorf("failed to resolve reparse point '%s': %w", cur, readErr)
+			}
+			linkTarget = normalizeWindowsLinkTarget(linkTarget)
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(cur), linkTarget)
+			}
+			parts := []string{linkTarget}
+			if i+1 < len(segs) {
+				parts = append(parts, segs[i+1:]...)
+			}
+			parts = append(parts, trailing...)
+			return filepath.Join(parts...), true, nil
+		}
+	}
+	return "", false, nil
+}
+
+func samePath(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func relInsideRoot(root, candidate string) (string, bool) {
+	rootClean := filepath.Clean(root)
+	candClean := filepath.Clean(candidate)
+
+	if runtime.GOOS == "windows" {
+		relLower, err := filepath.Rel(strings.ToLower(rootClean), strings.ToLower(candClean))
+		if err != nil {
+			return "", false
+		}
+		if relLower == "." || relLower == "" {
+			return ".", true
+		}
+		if !filepath.IsLocal(relLower) {
+			return "", false
+		}
+		if relOrig, err := filepath.Rel(rootClean, candClean); err == nil && (relOrig == "." || filepath.IsLocal(relOrig)) {
+			return relOrig, true
+		}
+		rootTrim := strings.TrimRight(rootClean, `\/`)
+		if len(candClean) > len(rootTrim) && (candClean[len(rootTrim)] == '\\' || candClean[len(rootTrim)] == '/') {
+			suffix := strings.TrimLeft(candClean[len(rootTrim)+1:], `\/`)
+			if suffix == "" {
+				return ".", true
+			}
+			if filepath.IsLocal(suffix) {
+				return suffix, true
+			}
+		}
+		return relLower, true
+	}
+
+	rel, err := filepath.Rel(rootClean, candClean)
 	if err != nil {
-		return false
+		return "", false
 	}
 	if rel == "." || rel == "" {
-		return true
+		return ".", true
 	}
-	return !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel)
+	if !filepath.IsLocal(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+func IsInsideRoot(candidate, root string) bool {
+	_, ok := relInsideRoot(root, candidate)
+	return ok
 }
 
 func formatEnabledWorkspaces(enabled []protocol.Workspace) string {
@@ -108,7 +247,7 @@ func ResolveSafePath(inputPath, workspaceArg string, workspaces []protocol.Works
 	if needle := strings.TrimSpace(workspaceArg); needle != "" {
 		for i := range enabled {
 			ws := &enabled[i]
-			if ws.ID == needle || ws.Name == needle || ws.Path == needle {
+			if ws.ID == needle || ws.Name == needle || samePath(ws.Path, needle) {
 				matchedWs = ws
 				break
 			}
@@ -132,7 +271,12 @@ func ResolveSafePath(inputPath, workspaceArg string, workspaces []protocol.Works
 		if err != nil {
 			return nil, err
 		}
-		return &ResolvedPath{ResolvedPath: realRoot, Workspace: *base, RelativePath: "."}, nil
+		return &ResolvedPath{
+			ResolvedPath:  realRoot,
+			WorkspaceRoot: realRoot,
+			Workspace:     *base,
+			RelativePath:  ".",
+		}, nil
 	}
 
 	var candidateAbs string
@@ -216,15 +360,12 @@ func ResolveSafePath(inputPath, workspaceArg string, workspaces []protocol.Works
 		if err != nil {
 			continue
 		}
-		if IsInsideRoot(realCandidate, realRoot) {
-			rel, err := filepath.Rel(realRoot, realCandidate)
-			if err != nil || rel == "" {
-				rel = "."
-			}
+		if rel, ok := relInsideRoot(realRoot, realCandidate); ok {
 			return &ResolvedPath{
-				ResolvedPath: realCandidate,
-				Workspace:    ws,
-				RelativePath: filepath.ToSlash(rel),
+				ResolvedPath:  realCandidate,
+				WorkspaceRoot: realRoot,
+				Workspace:     ws,
+				RelativePath:  filepath.ToSlash(rel),
 			}, nil
 		}
 	}

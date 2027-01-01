@@ -1,6 +1,7 @@
 import type {
   ActivityRecord,
   CommandRecord,
+  DeviceRoutingRule,
   DeviceSummary,
   DiffRecord,
   ExecutionMode,
@@ -74,7 +75,18 @@ export const api = {
       method: "POST"
     }),
 
+  rotateGlobalGatewayToken: () =>
+    requestJson<GlobalSettings>("/api/global-settings/rotate-global-gateway-token", {
+      method: "POST"
+    }),
+
   listDevices: () => requestJson<{ devices: DeviceSummary[] }>("/api/devices"),
+
+  updateDeviceRules: (deviceId: string, patch: Partial<DeviceRoutingRule>) =>
+    requestJson<{ device: DeviceSummary }>(`${devBase(deviceId)}/rules`, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
 
   deleteDevice: (deviceId: string) =>
     requestJson<{ ok: boolean }>(devBase(deviceId), {

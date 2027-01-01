@@ -7,11 +7,14 @@ import {
   KeyRound,
   Lock,
   RefreshCw,
+  Globe,
   Shield,
+  SlidersHorizontal,
   Terminal,
   Zap
 } from "lucide-react";
 import type {
+  DeviceAccessMode,
   DeviceSummary,
   ExecutionMode,
   GlobalSettings,
@@ -26,6 +29,7 @@ interface SettingsTabProps {
   globalSettings: GlobalSettings | null;
   onSettingsUpdated: (next: PublicSettings) => void;
   onGlobalSettingsUpdated: (next: GlobalSettings) => void;
+  onDeviceUpdated?: (next: DeviceSummary) => void;
 }
 
 export function SettingsTab({
@@ -33,9 +37,11 @@ export function SettingsTab({
   settings,
   globalSettings,
   onSettingsUpdated,
-  onGlobalSettingsUpdated
+  onGlobalSettingsUpdated,
+  onDeviceUpdated
 }: SettingsTabProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isZh = lang === "zh";
   const [revealDeviceSecret, setRevealDeviceSecret] = useState(false);
   const [revealClientSecret, setRevealClientSecret] = useState(false);
 
@@ -49,8 +55,18 @@ export function SettingsTab({
   const [newAdminPw, setNewAdminPw] = useState("");
   const [confirmAdminPw, setConfirmAdminPw] = useState("");
 
+  const [ruleEnabledInAll, setRuleEnabledInAll] = useState(activeDevice?.rules?.enabledInAll ?? true);
+  const [ruleAccessMode, setRuleAccessMode] = useState<DeviceAccessMode>(
+    activeDevice?.rules?.accessMode ?? "full"
+  );
+  const [ruleForceApproval, setRuleForceApproval] = useState(
+    activeDevice?.rules?.forceApproval ?? false
+  );
+  const [ruleTagsText, setRuleTagsText] = useState((activeDevice?.rules?.tags ?? []).join(", "));
+  const [ruleRoutingHint, setRuleRoutingHint] = useState(activeDevice?.rules?.routingHint ?? "");
+
   const [saving, setSaving] = useState(false);
-  const [rotating, setRotating] = useState<"gateway" | "client" | null>(null);
+  const [rotating, setRotating] = useState<"gateway" | "client" | "global_gateway" | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -62,11 +78,71 @@ export function SettingsTab({
     }
   }, [settings]);
 
+  useEffect(() => {
+    setRuleEnabledInAll(activeDevice?.rules?.enabledInAll ?? true);
+    setRuleAccessMode(activeDevice?.rules?.accessMode ?? "full");
+    setRuleForceApproval(activeDevice?.rules?.forceApproval ?? false);
+    setRuleTagsText((activeDevice?.rules?.tags ?? []).join(", "));
+    setRuleRoutingHint(activeDevice?.rules?.routingHint ?? "");
+  }, [activeDevice]);
+
   const origin =
     typeof window !== "undefined" ? window.location.origin : "https://your-worker.workers.dev";
   const clientToken = globalSettings?.clientTokenFull ?? "<CLIENT_TOKEN>";
   const gatewayToken = settings?.gatewayTokenFull ?? "<DEVICE_PASSWORD>";
   const clientCliCmd = `gemini-mcp --url ${origin} --token ${clientToken}`;
+  const unifiedMcpUrl = `${origin}/mcp/all`;
+
+  async function handleSaveDeviceRules(e: FormEvent) {
+    e.preventDefault();
+    if (!activeDevice) return;
+    setSaving(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const tags = ruleTagsText
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await api.updateDeviceRules(activeDevice.deviceId, {
+        enabledInAll: ruleEnabledInAll,
+        accessMode: ruleAccessMode,
+        forceApproval: ruleForceApproval,
+        tags,
+        routingHint: ruleRoutingHint.trim()
+      });
+      onDeviceUpdated?.(res.device);
+      setMessage(
+        isZh
+          ? `已保存设备「${activeDevice.name}」的 /mcp/all 多设备路由规则。`
+          : `Saved /mcp/all routing rules for "${activeDevice.name}".`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save device rules");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleRotateGlobalGatewayToken() {
+    setRotating("global_gateway");
+    setMessage(null);
+    setError(null);
+    try {
+      const updated = await api.rotateGlobalGatewayToken();
+      onGlobalSettingsUpdated(updated);
+      setRevealClientSecret(true);
+      setMessage(
+        isZh
+          ? "已重置 /mcp/all 全局 Gateway Token。"
+          : "Rotated /mcp/all Global Gateway Token."
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to rotate global gateway token");
+    } finally {
+      setRotating(null);
+    }
+  }
 
   function copy(key: string, val: string) {
     navigator.clipboard.writeText(val);
@@ -498,6 +574,210 @@ export function SettingsTab({
             </pre>
           </div>
         </div>
+      )}
+
+      {/* Unified Multi-Device MCP Entrypoint (/mcp/all) */}
+      <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 space-y-4">
+        <div>
+          <h2 className="text-[14px] font-semibold text-[var(--text-heading)] flex items-center gap-2">
+            <Globe className="w-4 h-4" />
+            {isZh ? "统一多设备入口 (/mcp/all)" : "Unified Multi-Device Endpoint (/mcp/all)"}
+          </h2>
+          <p className="text-[12px] text-[var(--text-muted)] mt-0.5">
+            {isZh
+              ? "单域名接入多台设备（解决 Gemini 按域名合并同域 MCP 的限制）。OAuth 客户端请直接使用管理员密码授权；非 OAuth 客户端可使用下方全局 Token。"
+              : "Connect multiple devices through a single domain (avoids Gemini host-level MCP merging). OAuth clients authorize with your Admin Password; non-OAuth clients can use the Global Gateway Token below."}
+          </p>
+        </div>
+
+        <div>
+          <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] mb-1.5">
+            <span>{isZh ? "统一 MCP 接入地址（同时支持 /all 别名）" : "Unified MCP URL (also aliased at /all)"}</span>
+            <button
+              type="button"
+              onClick={() => copy("mcp-all-url", unifiedMcpUrl)}
+              className="text-[var(--text-secondary)] hover:text-[var(--text-heading)] inline-flex items-center gap-1 cursor-pointer"
+            >
+              {copiedKey === "mcp-all-url" ? (
+                <Check className="w-3 h-3 text-emerald-500" />
+              ) : (
+                <Copy className="w-3 h-3" />
+              )}
+              {isZh ? "复制地址" : "Copy URL"}
+            </button>
+          </div>
+          <pre className="rounded border border-[var(--border-default)] bg-[var(--bg-code)] px-3 py-2 text-[12px] font-mono text-[var(--text-secondary)] overflow-x-auto">
+            {unifiedMcpUrl}
+          </pre>
+        </div>
+
+        {globalSettings?.globalGatewayTokenPreview && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+              <span>{isZh ? "全局 Gateway Token（Bearer / X-Gateway-Token）" : "Global Gateway Token (Bearer / X-Gateway-Token)"}</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={toggleRevealClient}
+                  className="text-[var(--text-secondary)] hover:text-[var(--text-heading)] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  {revealClientSecret ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                  {revealClientSecret ? (isZh ? "隐藏" : "Hide") : (isZh ? "显示" : "Reveal")}
+                </button>
+                {globalSettings.globalGatewayTokenFull && (
+                  <button
+                    type="button"
+                    onClick={() => copy("global-gw-token", globalSettings.globalGatewayTokenFull!)}
+                    className="text-[var(--text-secondary)] hover:text-[var(--text-heading)] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedKey === "global-gw-token" ? (
+                      <Check className="w-3 h-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    {isZh ? "复制" : "Copy"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleRotateGlobalGatewayToken}
+                  disabled={rotating === "global_gateway"}
+                  className="text-[var(--text-secondary)] hover:text-[var(--text-heading)] inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 ${rotating === "global_gateway" ? "animate-spin" : ""}`} />
+                  {isZh ? "重置" : "Rotate"}
+                </button>
+              </div>
+            </div>
+            <pre className="rounded border border-[var(--border-default)] bg-[var(--bg-code)] px-3 py-2 text-[12px] font-mono text-[var(--text-secondary)] overflow-x-auto">
+              {globalSettings.globalGatewayTokenFull ?? globalSettings.globalGatewayTokenPreview}
+            </pre>
+          </div>
+        )}
+      </div>
+
+      {/* Per-Device /mcp/all Routing Rules */}
+      {activeDevice && (
+        <form
+          onSubmit={handleSaveDeviceRules}
+          className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 space-y-4"
+        >
+          <div>
+            <h2 className="text-[14px] font-semibold text-[var(--text-heading)] flex items-center gap-2">
+              <SlidersHorizontal className="w-4 h-4" />
+              {isZh
+                ? `多设备路由规则（${activeDevice.name}）`
+                : `Multi-Device Routing Rules (${activeDevice.name})`}
+            </h2>
+            <p className="text-[12px] text-[var(--text-muted)] mt-0.5">
+              {isZh
+                ? "控制该设备在 /mcp/all 中的可见性、读写权限、强制审批以及注入给 Gemini 的路由提示。"
+                : "Control this device's visibility, access policy, forced command approval, and routing hint inside /mcp/all."}
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="flex items-start gap-2.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] p-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={ruleEnabledInAll}
+                onChange={(e) => setRuleEnabledInAll(e.target.checked)}
+                className="mt-0.5 accent-[var(--btn-primary-bg)]"
+              />
+              <div>
+                <div className="text-[13px] font-medium text-[var(--text-heading)]">
+                  {isZh ? "允许通过 /mcp/all 暴露此设备" : "Expose device in /mcp/all"}
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  {isZh ? "关闭后该设备对统一入口完全隐藏并拒绝调用。" : "When disabled, hidden and blocked from /mcp/all."}
+                </div>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-2.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] p-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={ruleForceApproval}
+                onChange={(e) => setRuleForceApproval(e.target.checked)}
+                className="mt-0.5 accent-[var(--btn-primary-bg)]"
+              />
+              <div>
+                <div className="text-[13px] font-medium text-[var(--text-heading)]">
+                  {isZh ? "强制所有命令走人工审批" : "Force approval for all commands"}
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  {isZh
+                    ? "即使本机开启 Bypass，通过 /mcp/all 执行命令时仍强制询问允许/拒绝。"
+                    : "Overrides Bypass mode for /mcp/all calls so every shell command requires approval."}
+                </div>
+              </div>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[12px] text-[var(--text-secondary)] mb-1">
+                {isZh ? "访问权限策略" : "Access Policy"}
+              </label>
+              <select
+                value={ruleAccessMode}
+                onChange={(e) => setRuleAccessMode(e.target.value as DeviceAccessMode)}
+                className="w-full h-10 sm:h-9 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-heading)] focus:outline-none focus:border-[var(--border-focus)]"
+              >
+                <option value="full">
+                  {isZh ? "full — 完整读写与命令" : "full — Read, write & commands"}
+                </option>
+                <option value="read_only">
+                  {isZh ? "read_only — 仅只读（拦截写文件与命令）" : "read_only — Read-only (blocks writes & commands)"}
+                </option>
+                <option value="disabled">
+                  {isZh ? "disabled — 在 /mcp/all 中禁用" : "disabled — Disabled in /mcp/all"}
+                </option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[12px] text-[var(--text-secondary)] mb-1">
+                {isZh ? "设备标签（逗号分隔）" : "Device Tags (comma-separated)"}
+              </label>
+              <input
+                type="text"
+                value={ruleTagsText}
+                onChange={(e) => setRuleTagsText(e.target.value)}
+                placeholder={isZh ? "例如：dev, windows, build" : "e.g. dev, windows, build"}
+                className="w-full h-10 sm:h-9 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-heading)] placeholder-[var(--text-faint)] focus:outline-none focus:border-[var(--border-focus)]"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-[12px] text-[var(--text-secondary)] mb-1">
+              {isZh ? "给 Gemini 的路由提示（routing_hint）" : "Routing Hint for Gemini (routing_hint)"}
+            </label>
+            <input
+              type="text"
+              maxLength={300}
+              value={ruleRoutingHint}
+              onChange={(e) => setRuleRoutingHint(e.target.value)}
+              placeholder={
+                isZh
+                  ? "例如：主力 Windows 开发机，负责 Go/Node 编译与本地代码编辑"
+                  : "e.g. Primary Windows workstation for Go/Node builds and local repo edits"
+              }
+              className="w-full h-10 sm:h-9 px-3 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-heading)] placeholder-[var(--text-faint)] focus:outline-none focus:border-[var(--border-focus)]"
+            />
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={saving}
+              className="w-full sm:w-auto h-10 sm:h-9 px-4 rounded-md bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] text-[13px] font-medium hover:bg-[var(--btn-primary-hover)] disabled:opacity-40 cursor-pointer"
+            >
+              {isZh ? "保存多设备规则" : "Save Routing Rules"}
+            </button>
+          </div>
+        </form>
       )}
 
       {/* Global WebUI Admin Password */}

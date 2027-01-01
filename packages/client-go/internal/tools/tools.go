@@ -273,9 +273,18 @@ func walkFiles(rootDir string, fn func(absPath, relPath string) bool) {
 			if current.rel != "" {
 				nextRel = current.rel + "/" + name
 			}
+			typ := entry.Type()
+			if typ&os.ModeSymlink != 0 {
+				continue
+			}
+			if typ&os.ModeIrregular != 0 {
+				if isLink, err := security.IsLinkOrJunction(nextAbs); err != nil || isLink {
+					continue
+				}
+			}
 			if entry.IsDir() {
 				subdirs = append(subdirs, walkDirFrame{abs: nextAbs, rel: nextRel})
-			} else if entry.Type().IsRegular() {
+			} else if typ.IsRegular() {
 				if !fn(nextAbs, nextRel) {
 					return
 				}
@@ -473,7 +482,12 @@ func HandleToolRequest(req protocol.ToolRequestPayload) protocol.ToolResponsePay
 		if err != nil {
 			return errResp(req.RequestID, err)
 		}
-		info, err := os.Stat(target.ResolvedPath)
+		wsRoot, relPath, err := openWorkspaceRoot(target)
+		if err != nil {
+			return errResp(req.RequestID, err)
+		}
+		defer wsRoot.Close()
+		info, err := wsRoot.Stat(relPath)
 		if err != nil {
 			return errResp(req.RequestID, err)
 		}
@@ -484,7 +498,7 @@ func HandleToolRequest(req protocol.ToolRequestPayload) protocol.ToolResponsePay
 			if info.Size() > maxMediaBytes {
 				return errResp(req.RequestID, fmt.Errorf("Media file is %d bytes (> %d bytes WebSocket relay limit). Resize/compress it or inspect via run_command.", info.Size(), maxMediaBytes))
 			}
-			rawBytes, err := os.ReadFile(target.ResolvedPath)
+			rawBytes, err := rootReadFile(wsRoot, relPath)
 			if err != nil {
 				return errResp(req.RequestID, err)
 			}
@@ -506,7 +520,7 @@ func HandleToolRequest(req protocol.ToolRequestPayload) protocol.ToolResponsePay
 		if info.Size() > maxReadBytes && !hasStart {
 			return errResp(req.RequestID, fmt.Errorf("File is %d bytes (> %d bytes). Pass start_line and end_line to read a range.", info.Size(), maxReadBytes))
 		}
-		rawBytes, err := os.ReadFile(target.ResolvedPath)
+		rawBytes, err := rootReadFile(wsRoot, relPath)
 		if err != nil {
 			return errResp(req.RequestID, err)
 		}
@@ -545,17 +559,22 @@ func HandleToolRequest(req protocol.ToolRequestPayload) protocol.ToolResponsePay
 		if err != nil {
 			return errResp(req.RequestID, err)
 		}
+		wsRoot, relPath, err := openWorkspaceRoot(target)
+		if err != nil {
+			return errResp(req.RequestID, err)
+		}
+		defer wsRoot.Close()
 		newContent := getString(req.Args, "content")
-		oldBytes, readErr := os.ReadFile(target.ResolvedPath)
+		oldBytes, readErr := rootReadFile(wsRoot, relPath)
 		existed := readErr == nil
 		oldContent := ""
 		if existed {
 			oldContent = string(oldBytes)
 		}
-		if err := os.MkdirAll(filepath.Dir(target.ResolvedPath), 0o755); err != nil {
+		if err := rootMkdirAll(wsRoot, filepath.Dir(relPath), 0o755); err != nil {
 			return errResp(req.RequestID, err)
 		}
-		if err := os.WriteFile(target.ResolvedPath, []byte(newContent), 0o644); err != nil {
+		if err := rootWriteFile(wsRoot, relPath, []byte(newContent), 0o644); err != nil {
 			return errResp(req.RequestID, err)
 		}
 		op := "create"
@@ -583,7 +602,12 @@ func HandleToolRequest(req protocol.ToolRequestPayload) protocol.ToolResponsePay
 		if err != nil {
 			return errResp(req.RequestID, err)
 		}
-		oldBytes, err := os.ReadFile(target.ResolvedPath)
+		wsRoot, relPath, err := openWorkspaceRoot(target)
+		if err != nil {
+			return errResp(req.RequestID, err)
+		}
+		defer wsRoot.Close()
+		oldBytes, err := rootReadFile(wsRoot, relPath)
 		if err != nil {
 			return errResp(req.RequestID, fmt.Errorf("File not found: %s", target.ResolvedPath))
 		}
@@ -609,7 +633,7 @@ func HandleToolRequest(req protocol.ToolRequestPayload) protocol.ToolResponsePay
 			newContent = strings.Replace(oldContent, searchStr, replaceStr, 1)
 			occurrences = 1
 		}
-		if err := os.WriteFile(target.ResolvedPath, []byte(newContent), 0o644); err != nil {
+		if err := rootWriteFile(wsRoot, relPath, []byte(newContent), 0o644); err != nil {
 			return errResp(req.RequestID, err)
 		}
 		suffix := ""
@@ -636,18 +660,23 @@ func HandleToolRequest(req protocol.ToolRequestPayload) protocol.ToolResponsePay
 		if err != nil {
 			return errResp(req.RequestID, err)
 		}
-		info, err := os.Stat(target.ResolvedPath)
+		wsRoot, relPath, err := openWorkspaceRoot(target)
+		if err != nil {
+			return errResp(req.RequestID, err)
+		}
+		defer wsRoot.Close()
+		info, err := wsRoot.Stat(relPath)
 		if err != nil {
 			return errResp(req.RequestID, fmt.Errorf("File not found: %s", target.ResolvedPath))
 		}
 		if !info.Mode().IsRegular() {
 			return errResp(req.RequestID, fmt.Errorf("'%s' is not a regular file", target.ResolvedPath))
 		}
-		oldBytes, err := os.ReadFile(target.ResolvedPath)
+		oldBytes, err := rootReadFile(wsRoot, relPath)
 		if err != nil {
 			return errResp(req.RequestID, err)
 		}
-		if err := os.Remove(target.ResolvedPath); err != nil {
+		if err := wsRoot.Remove(relPath); err != nil {
 			return errResp(req.RequestID, err)
 		}
 		d := diff.BuildDiffPayload(target.ResolvedPath, string(oldBytes), "", "delete", &target.Workspace, "Deleted "+target.RelativePath)

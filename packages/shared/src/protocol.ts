@@ -66,6 +66,16 @@ export interface ActivityRecord {
   createdAt: number;
 }
 
+export type DeviceAccessMode = "full" | "read_only" | "disabled";
+
+export interface DeviceRoutingRule {
+  enabledInAll: boolean;
+  accessMode: DeviceAccessMode;
+  forceApproval: boolean;
+  tags: string[];
+  routingHint: string;
+}
+
 export interface DeviceSummary {
   deviceId: string;
   name: string;
@@ -74,15 +84,19 @@ export interface DeviceSummary {
   arch: string;
   nodeVersion: string;
   clientVersion?: string;
+  executionMode?: ExecutionMode;
   online: boolean;
   connectedAt: number | null;
   lastSeenAt: number | null;
   createdAt: number;
+  rules?: DeviceRoutingRule;
 }
 
 export interface GlobalSettings {
   clientTokenPreview: string;
   clientTokenFull?: string;
+  globalGatewayTokenPreview?: string;
+  globalGatewayTokenFull?: string;
   passwordUpdatedAt: number | null;
   deviceCount: number;
 }

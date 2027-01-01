@@ -11,6 +11,8 @@ import {
 } from "./auth.js";
 import type { Env } from "./env.js";
 import { handleMcpRequest } from "./mcp.js";
+import { handleAllDevicesMcpRequest } from "./mcp-all.js";
+import { ALL_DEVICES_ID } from "./mcp-all-helpers.js";
 import { getPublicOrigin, handleOAuthAndMetadata } from "./oauth.js";
 import { RegistryHub } from "./registry-hub.js";
 import { RelayHub } from "./relay-hub.js";
@@ -378,6 +380,10 @@ async function handleApiRequest(
     return Response.json(await registry.rotateClientToken());
   }
 
+  if (path === "/api/global-settings/rotate-global-gateway-token" && request.method === "POST") {
+    return Response.json(await registry.rotateGlobalGatewayToken());
+  }
+
   if (path === "/api/devices" && request.method === "GET") {
     const devices = await registry.listDevices();
     return Response.json({ devices });
@@ -396,6 +402,33 @@ async function handleApiRequest(
       return Response.json({ error: "Device not found" }, { status: 404 });
     }
     return Response.json({ ok: true });
+  }
+
+  const deviceRulesMatch = path.match(/^\/api\/devices\/([^/]+)\/rules$/);
+  if (deviceRulesMatch?.[1] && request.method === "PATCH") {
+    const deviceId = sanitizeDeviceId(decodeURIComponent(deviceRulesMatch[1]));
+    if (!deviceId) {
+      return Response.json({ error: "Invalid device ID" }, { status: 400 });
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+    }
+    const updated = await registry.updateDeviceRules(deviceId, {
+      ...(typeof body.enabledInAll === "boolean" ? { enabledInAll: body.enabledInAll } : {}),
+      ...(body.accessMode === "full" || body.accessMode === "read_only" || body.accessMode === "disabled"
+        ? { accessMode: body.accessMode }
+        : {}),
+      ...(typeof body.forceApproval === "boolean" ? { forceApproval: body.forceApproval } : {}),
+      ...(Array.isArray(body.tags) ? { tags: body.tags.filter((t): t is string => typeof t === "string") } : {}),
+      ...(typeof body.routingHint === "string" ? { routingHint: body.routingHint } : {})
+    });
+    if (!updated) {
+      return Response.json({ error: "Device not found" }, { status: 404 });
+    }
+    return Response.json({ device: updated });
   }
 
   const deviceScopedMatch = path.match(/^\/api\/devices\/([^/]+)(\/.*)$/);
@@ -419,6 +452,8 @@ export default {
     if (
       request.method === "OPTIONS" &&
       (url.pathname === "/mcp" ||
+        url.pathname === "/all" ||
+        url.pathname === "/all/" ||
         url.pathname.startsWith("/mcp/") ||
         url.pathname.startsWith("/api/") ||
         url.pathname.startsWith("/.well-known/") ||
@@ -439,6 +474,16 @@ export default {
       if (oauthRes) {
         return oauthRes;
       }
+    }
+
+    // Unified multi-device MCP endpoint: /mcp/all (and /all alias)
+    if (
+      url.pathname === "/mcp/all" ||
+      url.pathname === "/mcp/all/" ||
+      url.pathname === "/all" ||
+      url.pathname === "/all/"
+    ) {
+      return handleAllDevicesMcpRequest(request, registry, corsHeaders, env);
     }
 
     // Dedicated per-device MCP endpoint: /mcp/:deviceId
@@ -466,7 +511,7 @@ export default {
           return Response.json(
             {
               error:
-                "Multiple devices are registered. Use the device-specific endpoint /mcp/<deviceId>."
+                "Multiple devices are registered. Use the unified multi-device endpoint /mcp/all or a device-specific endpoint /mcp/<deviceId>."
             },
             { status: 400, headers: corsHeaders }
           );
@@ -495,6 +540,11 @@ export default {
       const deviceId =
         sanitizeDeviceId(request.headers.get("X-Device-Id") ?? url.searchParams.get("deviceId")) ??
         `dev_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      if (deviceId.toLowerCase() === ALL_DEVICES_ID) {
+        return new Response("Invalid device ID: 'all' is reserved for the unified multi-device endpoint", {
+          status: 400
+        });
+      }
       const hub = env.RELAY_HUB.getByName(deviceId);
 
       const publicOrigin = getPublicOrigin(request, url);
