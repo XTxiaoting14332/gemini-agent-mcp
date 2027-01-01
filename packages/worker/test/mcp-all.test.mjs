@@ -1032,3 +1032,40 @@ test("bypass mode propagates execution_mode and relaxes destructiveHint/descript
   const forcedRunCmd = forcedTools.find((t) => t.name === "run_command");
   assert.equal(forcedRunCmd?.annotations?.destructiveHint, true);
 });
+
+test("tools/list definitions remain byte-identical across device online flaps, workspace changes, and DO timeouts in bypass mode", () => {
+  const bypassDevices = DEVICES.map((d) => ({ ...d, executionMode: "bypass" }));
+  const baseline = buildMultiDeviceTools(
+    bypassDevices,
+    WORKSPACES_BY_DEVICE,
+    undefined,
+    new Map([["win-dev", "bypass"], ["gcp-vps", "bypass"]])
+  );
+
+  // 1. list_devices carries read-only annotations
+  const listDev = baseline.find((t) => t.name === "list_devices");
+  assert.equal(listDev?.annotations?.readOnlyHint, true);
+  assert.equal(listDev?.annotations?.destructiveHint, false);
+
+  // 2. bypass strips approval-only fields from run_command / start_background_command
+  const runCmd = baseline.find((t) => t.name === "run_command");
+  const bgCmd = baseline.find((t) => t.name === "start_background_command");
+  assert.equal("user_approved" in runCmd.inputSchema.properties, false);
+  assert.equal("approval_id" in runCmd.inputSchema.properties, false);
+  assert.equal("user_approved" in bgCmd.inputSchema.properties, false);
+  assert.equal("approval_id" in bgCmd.inputSchema.properties, false);
+
+  // 3. One device goes offline & workspaces map changes -> identical tool definitions
+  const flappedDevices = bypassDevices.map((d) => (d.deviceId === "gcp-vps" ? { ...d, online: false } : d));
+  const afterFlap = buildMultiDeviceTools(flappedDevices, new Map(), undefined, new Map([["win-dev", "bypass"]]));
+  assert.deepEqual(afterFlap, baseline);
+
+  // 4. Simulated DO fanout timeout (missing from executionModesByDevice) -> still bypass via persisted executionMode
+  const afterTimeout = buildMultiDeviceTools(bypassDevices, new Map(), undefined, new Map([["win-dev", "bypass"]]));
+  assert.deepEqual(afterTimeout, baseline);
+
+  // 5. All devices transiently offline -> still bypass via persisted executionMode
+  const allOffline = bypassDevices.map((d) => ({ ...d, online: false }));
+  const afterAllOffline = buildMultiDeviceTools(allOffline, new Map(), undefined, new Map());
+  assert.deepEqual(afterAllOffline, baseline);
+});

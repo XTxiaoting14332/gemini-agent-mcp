@@ -583,6 +583,8 @@ export class RelayHub extends DurableObject<Env> {
       ws.serializeAttachment(updated);
 
       const registry = this.env.REGISTRY_HUB.getByName("global");
+      const currentExecutionMode: ExecutionMode =
+        this.getSetting("executionMode") === "bypass" ? "bypass" : "auto";
       await registry.upsertDevice({
         deviceId,
         name: updated.name,
@@ -591,6 +593,7 @@ export class RelayHub extends DurableObject<Env> {
         arch: updated.arch,
         nodeVersion: updated.nodeVersion,
         ...(updated.clientVersion ? { clientVersion: updated.clientVersion } : {}),
+        executionMode: currentExecutionMode,
         online: true,
         connectedAt: updated.connectedAt,
         lastSeenAt: updated.lastSeenAt
@@ -722,6 +725,10 @@ export class RelayHub extends DurableObject<Env> {
   }): Promise<PublicSettings> {
     if (patch.executionMode === "auto" || patch.executionMode === "bypass") {
       this.setSetting("executionMode", patch.executionMode);
+      const registry = this.env.REGISTRY_HUB.getByName("global");
+      await registry
+        .updateDeviceExecutionMode(this.getResolvedDeviceId(), patch.executionMode)
+        .catch(() => {});
       this.addActivity(
         "settings",
         `Execution mode set to ${patch.executionMode}`,

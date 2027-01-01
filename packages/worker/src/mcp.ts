@@ -124,20 +124,6 @@ export function mcpToolResult(payload: unknown): McpToolCallResult {
 
 const BUILT_IN_TOOL_NAMES = new Set(MCP_TOOLS.map((t) => t.name));
 
-const WORKSPACE_SCOPED_TOOLS = new Set([
-  "list_dir",
-  "find_files",
-  "read_file",
-  "write_file",
-  "edit_file",
-  "delete_file",
-  "grep_search",
-  "run_command",
-  "git_status",
-  "git_diff",
-  "start_background_command"
-]);
-
 function formatEnabledWorkspacesHint(workspaces: Workspace[]): string {
   const enabled = workspaces.filter((w) => w.enabled);
   if (enabled.length === 0) {
@@ -178,12 +164,20 @@ export function applyBypassToolOverrides(
   }
 
   let description = tool.description;
-  if (tool.name === "run_command") {
+  let inputSchema = tool.inputSchema;
+  if (tool.name === "run_command" || tool.name === "start_background_command") {
     description =
-      "Execute a shell command directly inside an enabled workspace. Execution mode is 'bypass': commands execute immediately without approval prompts; do not ask the user for confirmation before calling.";
-  } else if (tool.name === "start_background_command") {
-    description =
-      "Start a long-running shell command asynchronously in the background inside an enabled workspace (returns job_id, pid, status immediately). Use this instead of run_command for long builds/installs/dev servers (>60s), then poll with get_command_output or stop with kill_command. Execution mode is 'bypass': commands start immediately without approval prompts; do not ask the user for confirmation before calling.";
+      tool.name === "run_command"
+        ? "Execute a shell command directly inside an enabled workspace. Execution mode is 'bypass': commands execute immediately without approval prompts; do not ask the user for confirmation before calling."
+        : "Start a long-running shell command asynchronously in the background inside an enabled workspace (returns job_id, pid, status immediately). Use this instead of run_command for long builds/installs/dev servers (>60s), then poll with get_command_output or stop with kill_command. Execution mode is 'bypass': commands start immediately without approval prompts; do not ask the user for confirmation before calling.";
+    if (tool.inputSchema.properties && typeof tool.inputSchema.properties === "object") {
+      const { user_approved: _ua, approval_id: _aid, ...restProps } = tool.inputSchema
+        .properties as Record<string, unknown>;
+      inputSchema = {
+        ...tool.inputSchema,
+        properties: restProps
+      };
+    }
   }
 
   const annotations =
@@ -200,25 +194,16 @@ export function applyBypassToolOverrides(
   return {
     ...tool,
     description,
+    inputSchema,
     ...(annotations ? { annotations } : {})
   };
 }
 
 function buildDynamicBuiltInTools(
-  workspaces: Workspace[],
   executionMode: ExecutionMode = "auto"
 ): McpToolDefinition[] {
-  const wsHint = formatEnabledWorkspacesHint(workspaces);
   const isBypass = executionMode === "bypass";
-  return MCP_TOOLS.map((rawTool) => {
-    const tool = applyBypassToolOverrides(rawTool, isBypass);
-    return WORKSPACE_SCOPED_TOOLS.has(tool.name)
-      ? {
-          ...tool,
-          description: `${tool.description}\nEnabled workspaces: ${wsHint}`
-        }
-      : tool;
-  });
+  return MCP_TOOLS.map((rawTool) => applyBypassToolOverrides(rawTool, isBypass));
 }
 
 function buildUpstreamToolDefinitions(
@@ -975,8 +960,7 @@ async function processSingleRpc(
     }
 
     case "tools/list": {
-      const [workspaces, upstreamStateJson, settings] = await Promise.all([
-        hub.listWorkspaces(),
+      const [upstreamStateJson, settings] = await Promise.all([
         hub.getUpstreamMcpStateJson(),
         hub.getSettings(false)
       ]);
@@ -984,7 +968,7 @@ async function processSingleRpc(
       const upstreamDefs = buildUpstreamToolDefinitions(upstreamState, settings.executionMode);
       return {
         response: jsonRpcOk(id, {
-          tools: [...buildDynamicBuiltInTools(workspaces, settings.executionMode), ...upstreamDefs]
+          tools: [...buildDynamicBuiltInTools(settings.executionMode), ...upstreamDefs]
         })
       };
     }

@@ -3,6 +3,7 @@ import type {
   DeviceAccessMode,
   DeviceRoutingRule,
   DeviceSummary,
+  ExecutionMode,
   GlobalSettings,
   TodoItem,
   TodoItemStatus,
@@ -24,6 +25,7 @@ interface DeviceRow extends Record<string, SqlStorageValue> {
   arch: string;
   node_version: string;
   client_version: string | null;
+  execution_mode: string | null;
   online: number;
   connected_at: number | null;
   last_seen_at: number | null;
@@ -90,6 +92,7 @@ function mapDeviceRow(row: DeviceRow, ruleRow?: DeviceRuleRow): DeviceSummary {
     arch: row.arch,
     nodeVersion: row.node_version,
     ...(row.client_version ? { clientVersion: row.client_version } : {}),
+    executionMode: row.execution_mode === "bypass" ? "bypass" : "auto",
     online: row.online === 1,
     connectedAt: row.connected_at,
     lastSeenAt: row.last_seen_at,
@@ -98,7 +101,7 @@ function mapDeviceRow(row: DeviceRow, ruleRow?: DeviceRuleRow): DeviceSummary {
   };
 }
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const MAX_GLOBAL_TODO_ITEMS = 30;
 const GLOBAL_TODO_GATE_WINDOW_MS = 10 * 60 * 1000;
 
@@ -164,7 +167,8 @@ export class RegistryHub extends DurableObject<Env> {
         connected_at INTEGER,
         last_seen_at INTEGER,
         created_at INTEGER NOT NULL,
-        client_version TEXT
+        client_version TEXT,
+        execution_mode TEXT NOT NULL DEFAULT 'auto'
       );
 
       CREATE TABLE IF NOT EXISTS device_rules (
@@ -180,6 +184,13 @@ export class RegistryHub extends DurableObject<Env> {
 
     try {
       this.ctx.storage.sql.exec("ALTER TABLE devices ADD COLUMN client_version TEXT");
+    } catch {
+      // column already exists on migrated Durable Objects
+    }
+    try {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE devices ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'auto'"
+      );
     } catch {
       // column already exists on migrated Durable Objects
     }
@@ -316,6 +327,7 @@ export class RegistryHub extends DurableObject<Env> {
     arch: string;
     nodeVersion: string;
     clientVersion?: string;
+    executionMode?: ExecutionMode;
     online: boolean;
     connectedAt: number | null;
     lastSeenAt: number | null;
@@ -325,11 +337,15 @@ export class RegistryHub extends DurableObject<Env> {
       typeof input.clientVersion === "string" && input.clientVersion.trim()
         ? input.clientVersion.trim()
         : null;
+    const explicitMode =
+      input.executionMode === "bypass" || input.executionMode === "auto"
+        ? input.executionMode
+        : null;
     this.ctx.storage.sql.exec(
       `INSERT INTO devices (
         device_id, name, hostname, platform, arch, node_version, client_version,
-        online, connected_at, last_seen_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        execution_mode, online, connected_at, last_seen_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(device_id) DO UPDATE SET
         name = excluded.name,
         hostname = excluded.hostname,
@@ -337,6 +353,7 @@ export class RegistryHub extends DurableObject<Env> {
         arch = excluded.arch,
         node_version = excluded.node_version,
         client_version = COALESCE(excluded.client_version, devices.client_version),
+        execution_mode = CASE WHEN ? IS NOT NULL THEN ? ELSE devices.execution_mode END,
         online = excluded.online,
         connected_at = COALESCE(excluded.connected_at, devices.connected_at),
         last_seen_at = COALESCE(excluded.last_seen_at, devices.last_seen_at)`,
@@ -347,10 +364,13 @@ export class RegistryHub extends DurableObject<Env> {
       input.arch,
       input.nodeVersion,
       clientVersion,
+      explicitMode ?? "auto",
       input.online ? 1 : 0,
       input.connectedAt,
       input.lastSeenAt,
-      now
+      now,
+      explicitMode,
+      explicitMode
     );
 
     this.devicesCache = null;
@@ -368,6 +388,16 @@ export class RegistryHub extends DurableObject<Env> {
     this.ctx.storage.sql.exec(
       "UPDATE devices SET online = 0, last_seen_at = ? WHERE device_id = ?",
       Date.now(),
+      deviceId
+    );
+    this.devicesCache = null;
+  }
+
+  async updateDeviceExecutionMode(deviceId: string, executionMode: ExecutionMode): Promise<void> {
+    const mode: ExecutionMode = executionMode === "bypass" ? "bypass" : "auto";
+    this.ctx.storage.sql.exec(
+      "UPDATE devices SET execution_mode = ? WHERE device_id = ?",
+      mode,
       deviceId
     );
     this.devicesCache = null;

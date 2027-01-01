@@ -100,12 +100,18 @@ async function fetchOnlineExecutionModesMap(
   devices: DeviceSummary[]
 ): Promise<Map<string, ExecutionMode>> {
   const map = new Map<string, ExecutionMode>();
-  const online = devices.filter((d) => d.online && isDeviceExposedInAll(d));
+  const exposed = devices.filter(isDeviceExposedInAll);
+  for (const d of exposed) {
+    if (d.executionMode === "bypass" || d.executionMode === "auto") {
+      map.set(d.deviceId, d.executionMode);
+    }
+  }
+  const online = exposed.filter((d) => d.online);
   const settled = await Promise.allSettled(
     online.map(async (d) => {
       const hub = env.RELAY_HUB.getByName(d.deviceId);
       if (typeof hub.getSettings !== "function") {
-        return { deviceId: d.deviceId, mode: "auto" as ExecutionMode };
+        return { deviceId: d.deviceId, mode: (d.executionMode ?? "auto") as ExecutionMode };
       }
       const settings = await withTimeout(hub.getSettings(false), FANOUT_TIMEOUT_MS);
       const mode: ExecutionMode = settings?.executionMode === "bypass" ? "bypass" : "auto";
@@ -534,14 +540,13 @@ async function processMultiDeviceRpc(
 
     case "tools/list": {
       const devices = await registry.listDevices();
-      const [workspacesMap, upstreamMap, executionModesMap] = await Promise.all([
-        fetchOnlineWorkspacesMap(env, devices),
+      const [upstreamMap, executionModesMap] = await Promise.all([
         fetchOnlineUpstreamMap(env, devices),
         fetchOnlineExecutionModesMap(env, devices)
       ]);
       return {
         response: jsonRpcOk(id, {
-          tools: buildMultiDeviceTools(devices, workspacesMap, upstreamMap, executionModesMap)
+          tools: buildMultiDeviceTools(devices, undefined, upstreamMap, executionModesMap)
         })
       };
     }

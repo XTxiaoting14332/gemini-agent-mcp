@@ -382,6 +382,13 @@ export const LIST_DEVICES_TOOL: McpToolDefinition = {
   name: "list_devices",
   description:
     "List all devices enabled on this unified multi-device gateway (/mcp/all), including each device's device_id, name, hostname, platform, online status, access_mode, force_approval, tags, routing_hint, and enabled workspaces. Call this first whenever you need to choose which device to operate on.",
+  annotations: {
+    title: "List Devices",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false
+  },
   inputSchema: {
     type: "object",
     properties: {
@@ -409,7 +416,7 @@ export function buildMultiDeviceUpstreamTools(
 
     const state = upstreamByDevice.get(dev.deviceId);
     if (!state || !Array.isArray(state.servers)) continue;
-    const devMode = executionModesByDevice?.get(dev.deviceId) ?? "auto";
+    const devMode = executionModesByDevice?.get(dev.deviceId) ?? dev.executionMode ?? "auto";
     const devBypass = devMode === "bypass" && !rules.forceApproval;
 
     for (const srv of state.servers) {
@@ -457,23 +464,21 @@ export function buildMultiDeviceUpstreamTools(
 
 export function buildMultiDeviceTools(
   devices: DeviceSummary[],
-  workspacesByDevice: Map<string, Workspace[]>,
+  _workspacesByDevice?: Map<string, Workspace[]>,
   upstreamByDevice?: Map<string, UpstreamMcpState>,
   executionModesByDevice?: Map<string, ExecutionMode>
 ): McpToolDefinition[] {
   const exposed = devices.filter(isDeviceExposedInAll);
-  const devicesHint = formatDevicesHint(exposed, workspacesByDevice);
   const requireDeviceInSchema = exposed.length > 1;
-  const onlineActionable = exposed.filter(
-    (d) => d.online && getEffectiveDeviceRules(d).accessMode !== "read_only"
-  );
+  const actionable = exposed.filter((d) => getEffectiveDeviceRules(d).accessMode !== "read_only");
+  const onlineActionable = actionable.filter((d) => d.online);
+  const bypassCandidates = onlineActionable.length > 0 ? onlineActionable : actionable;
   const allBypass =
-    onlineActionable.length > 0 &&
-    onlineActionable.every(
-      (d) =>
-        executionModesByDevice?.get(d.deviceId) === "bypass" &&
-        !getEffectiveDeviceRules(d).forceApproval
-    );
+    bypassCandidates.length > 0 &&
+    bypassCandidates.every((d) => {
+      const mode = executionModesByDevice?.get(d.deviceId) ?? d.executionMode;
+      return mode === "bypass" && !getEffectiveDeviceRules(d).forceApproval;
+    });
 
   const builtIns = MCP_TOOLS.map((rawTool) => {
     const tool = applyBypassToolOverrides(rawTool, allBypass);
@@ -493,16 +498,13 @@ export function buildMultiDeviceTools(
 
     const deviceParamDesc =
       tool.name === "manage_todo_list"
-        ? `Optional target device. Omit to manage the unified cross-device global todo list; specify a device to manage that device's WebUI todo list. Devices: ${devicesHint}`
+        ? "Optional target device (device_id, name, or hostname). Omit to manage the unified cross-device global todo list; specify a device to manage that device's WebUI todo list."
         : isOptionalDevice
-          ? `Optional target device (device_id, name, or hostname). Omit on read-only aggregate tools to query all online devices, or omit when passing a device-scoped approval_id/job_id. Devices: ${devicesHint}`
-          : `Target device identifier (device_id, name, or hostname). Call list_devices first if unsure. Devices: ${devicesHint}`;
-
-    const suffix = `\n[Multi-Device Gateway] Devices: ${devicesHint}`;
+          ? "Optional target device (device_id, name, or hostname). Omit on read-only aggregate tools to query all online devices, or omit when passing a device-scoped approval_id/job_id."
+          : "Target device identifier (device_id, name, or hostname). Call list_devices first if unsure.";
 
     return {
       ...tool,
-      description: `${tool.description}${suffix}`,
       inputSchema: {
         ...tool.inputSchema,
         properties: {

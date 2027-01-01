@@ -84,6 +84,7 @@ export interface DeviceSummary {
   arch: string;
   nodeVersion: string;
   clientVersion?: string;
+  executionMode?: ExecutionMode;
   online: boolean;
   connectedAt: number | null;
   lastSeenAt: number | null;
